@@ -27,6 +27,32 @@ pub struct ScanOptions {
     /// to the text engine and on to the HTML engine. `None` in the `impeccable`
     /// binary, which ships the built-in rules only.
     pub rule_pack: Option<&'static dyn RulePack>,
+    /// URL scans only: leave known consent managers' banners on the page
+    /// (`--no-consent-hiding`). By default the browser engine hides them
+    /// before the rule pass.
+    pub keep_consent_banners: bool,
+    /// URL scans only: leave product tours, site-builder badges and
+    /// preloaders on the page (`--no-overlay-hiding`). By default the browser
+    /// engine waits briefly for a preloader and hides what is left, and hides
+    /// known tours and badges, before the rule pass.
+    pub keep_overlays: bool,
+    /// URL scans only: rules whose findings the CLI removes after the scan
+    /// (`ignoreRules`, and every rule outside the requested `--scope`s). The
+    /// browser engine reports them as before; it only stops letting one of
+    /// them stand in for another rule's finding (vanishing ink).
+    pub unreported_rules: Vec<String>,
+    /// Whether `detector.ignoreFiles` waives a linked stylesheet (given its
+    /// absolute path). The static HTML engine still reads it for the cascade
+    /// but leaves it out of the page-level pattern scan.
+    pub ignored_linked_stylesheet: Option<Rc<dyn Fn(&str) -> bool>>,
+}
+
+/// A URL scan's findings plus the notes the CLI prints about how the page
+/// was scanned (a consent banner or a preloader the engine hid, say).
+#[derive(Debug, Default)]
+pub struct UrlScan {
+    pub findings: Vec<Finding>,
+    pub notes: Vec<String>,
 }
 
 /// An error an engine raises; `detectCli` reports it the way the JS surfaces
@@ -64,17 +90,39 @@ pub trait HtmlEngine {
 pub trait UrlEngine {
     /// A single-URL scan (`detectUrl`: `waitUntil: 'networkidle0'`, `settleMs: 0`).
     fn detect_url(&self, url: &str, options: &ScanOptions) -> Result<Vec<Finding>, EngineError>;
+    /// [`UrlEngine::detect_url`] plus notes for the text output. Engines with
+    /// nothing to say keep the default.
+    fn detect_url_scan(&self, url: &str, options: &ScanOptions) -> Result<UrlScan, EngineError> {
+        Ok(UrlScan { findings: self.detect_url(url, options)?, notes: Vec::new() })
+    }
     /// A shared-browser session for multi-URL scans (`createBrowserDetector()`:
     /// `waitUntil: 'load'`, `settleMs: 100`). Return `None` when the engine has
     /// no shared mode; `detect_url` is used per target instead.
     fn open_shared(&self) -> Option<Box<dyn SharedBrowser + '_>> {
         None
     }
+    /// `--cdp`: scan a page of an app that is already running, through its
+    /// DevTools endpoint, with the same passes and output as a URL scan. The
+    /// engine attaches without launching, navigating, resizing or closing
+    /// anything, and leaves the page as it found it. `target` is the
+    /// `--target` substring of the page's URL or title.
+    fn detect_cdp_scan(
+        &self,
+        _endpoint: &crate::cdp_endpoint::CdpEndpoint,
+        _target: Option<&str>,
+        _options: &ScanOptions,
+    ) -> Result<UrlScan, EngineError> {
+        Err(EngineError::new("this build cannot attach to a running app (--cdp)"))
+    }
 }
 
 /// A `createBrowserDetector()` handle: `detectUrl` per target, `close()` at the end.
 pub trait SharedBrowser {
     fn detect_url(&self, url: &str, options: &ScanOptions) -> Result<Vec<Finding>, EngineError>;
+    /// [`SharedBrowser::detect_url`] plus notes, as [`UrlEngine::detect_url_scan`].
+    fn detect_url_scan(&self, url: &str, options: &ScanOptions) -> Result<UrlScan, EngineError> {
+        Ok(UrlScan { findings: self.detect_url(url, options)?, notes: Vec::new() })
+    }
     fn close(&self);
     /// The eager half of `createBrowserDetector()`: bring the browser up now,
     /// so a launch failure is reported once before the loop and every URL

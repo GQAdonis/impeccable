@@ -1,7 +1,13 @@
 //! Immutable, explicit static-HTML inputs for native capture. Not a framework server.
 //! The native caller owns the selection; private bound inputs are never HTTP routes.
+use impeccable_browser::html_snapshot::Connections;
 use impeccable_comp_verbs::asset_capture::capture_sha256 as hash;
 use serde_json::{Value, json};
+/// Most raster regions one native capture measures in a frame. The browser
+/// adapter batches a frame's regions into one document and refuses a larger
+/// batch, so no native capture, in process or through the host service, ever
+/// carries more receipts per frame than this.
+pub const MAX_CAPTURE_REGIONS: usize = 32;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -9,7 +15,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -35,7 +41,19 @@ pub struct HtmlSnapshot {
     files: BTreeMap<String, Vec<u8>>,
     manifest: Value,
     digest: String,
+    /// Every well-formed path a page asked this snapshot's servers for, served
+    /// or not. Entry capture reads it to refuse a page that
+    /// asks for a bound input it is never served (the comp) or loads a copy.
+    requested: Mutex<RequestLog>,
 }
+/// Distinct requested paths, bounded. A page that asks for more than the bound
+/// cannot hide a request past it: the log reports the overflow instead.
+#[derive(Default)]
+struct RequestLog {
+    paths: BTreeSet<String>,
+    overflowed: bool,
+}
+const MAX_LOGGED_REQUESTS: usize = 4096;
 impl HtmlSnapshot {
     pub fn freeze(selection: SnapshotSelection) -> Result<Self, String> {
         let root = fs::canonicalize(&selection.root).map_err(|e| format!("snapshot root: {e}"))?;
@@ -87,6 +105,7 @@ impl HtmlSnapshot {
             files,
             manifest,
             digest,
+            requested: Mutex::new(RequestLog::default()),
         };
         snapshot.verify_current()?;
         Ok(snapshot)
@@ -127,10 +146,10 @@ impl HtmlSnapshot {
         use impeccable_comp_verbs::asset_capture::AssetCaptureRequest;
         self.verify_current()?;
         if region_ids.is_empty()
-            || region_ids.len() > 32
+            || region_ids.len() > MAX_CAPTURE_REGIONS
             || region_ids.iter().copied().collect::<BTreeSet<_>>().len() != region_ids.len()
         {
-            return Err("capture requires 1 to 32 distinct regions".into());
+            return Err(format!("capture requires 1 to {MAX_CAPTURE_REGIONS} distinct regions"));
         }
         let spec: Value = serde_json::from_slice(
             self.bytes(spec_path)
@@ -249,6 +268,18 @@ impl HtmlSnapshot {
     pub fn bytes(&self, name: &str) -> Option<&[u8]> {
         self.files.get(name).map(Vec::as_slice)
     }
+    /// Whether the page may be served this path (bound-only inputs are not).
+    pub fn is_served(&self, name: &str) -> bool {
+        self.served.contains(name)
+    }
+    /// The distinct paths pages asked for since the last call, emptying the log.
+    pub fn take_requested(&self) -> Result<Vec<String>, String> {
+        let log = std::mem::take(&mut *self.requested.lock().unwrap_or_else(|e| e.into_inner()));
+        if log.overflowed {
+            return Err(format!("the page requested more than {MAX_LOGGED_REQUESTS} distinct paths"));
+        }
+        Ok(log.paths.into_iter().collect())
+    }
     pub fn verify_current(&self) -> Result<(), String> {
         for (name, bytes) in &self.files {
             if read_input(&self.root, name)? != *bytes {
@@ -259,27 +290,7 @@ impl HtmlSnapshot {
     }
     /// Strict origin-form routes. Decode percent-encoded UTF-8, but never separators.
     pub fn serve_path(&self, target: &str) -> Option<String> {
-        let raw = target.strip_prefix('/')?.split('?').next()?;
-        let mut bytes = Vec::new();
-        let input = raw.as_bytes();
-        let mut i = 0;
-        while i < input.len() {
-            if input[i] == b'%' {
-                let hex = std::str::from_utf8(input.get(i + 1..i + 3)?).ok()?;
-                let byte = u8::from_str_radix(hex, 16).ok()?;
-                if matches!(byte, b'/' | b'\\' | 0) {
-                    return None;
-                }
-                bytes.push(byte);
-                i += 3;
-            } else {
-                bytes.push(input[i]);
-                i += 1;
-            }
-        }
-        let name = String::from_utf8(bytes).ok()?;
-        valid_relative(&name).ok()?;
-        self.served.contains(&name).then_some(name)
+        decode_target(target).filter(|name| self.served.contains(name))
     }
     pub fn serve(self: &Arc<Self>) -> Result<SnapshotServer, String> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
@@ -290,11 +301,16 @@ impl HtmlSnapshot {
         let worker_stop = stop.clone();
         let snapshot = self.clone();
         let worker_host = host.clone();
+        let connections = Connections::default();
+        let worker_connections = connections.clone();
         let worker = thread::spawn(move || {
             while !worker_stop.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = respond(&mut stream, &worker_host, &snapshot);
+                    Ok((stream, _)) => {
+                        let (host, snapshot) = (worker_host.clone(), snapshot.clone());
+                        worker_connections.spawn(stream, move |stream| {
+                            let _ = respond(stream, &host, &snapshot);
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5))
@@ -308,8 +324,32 @@ impl HtmlSnapshot {
             entry: self.entry.clone(),
             stop,
             worker: Some(worker),
+            connections,
         })
     }
+}
+fn decode_target(target: &str) -> Option<String> {
+    let raw = target.strip_prefix('/')?.split('?').next()?;
+    let mut bytes = Vec::new();
+    let input = raw.as_bytes();
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' {
+            let hex = std::str::from_utf8(input.get(i + 1..i + 3)?).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if matches!(byte, b'/' | b'\\' | 0) {
+                return None;
+            }
+            bytes.push(byte);
+            i += 3;
+        } else {
+            bytes.push(input[i]);
+            i += 1;
+        }
+    }
+    let name = String::from_utf8(bytes).ok()?;
+    valid_relative(&name).ok()?;
+    Some(name)
 }
 fn valid_relative(name: &str) -> Result<(), String> {
     if name.is_empty()
@@ -420,6 +460,7 @@ pub struct SnapshotServer {
     entry: String,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    connections: Connections,
 }
 impl SnapshotServer {
     pub fn entry_url(&self) -> String {
@@ -432,6 +473,7 @@ impl Drop for SnapshotServer {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        self.connections.close_all();
     }
 }
 fn respond(
@@ -443,8 +485,12 @@ fn respond(
     // switch accepted streams back before write_all; otherwise large bodies
     // stop at EWOULDBLOCK and appear as valid-header/truncated-image responses.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    // Chrome can connect and then write its request seconds later (see
+    // impeccable_browser::html_snapshot); closing the socket early stalls the
+    // navigation past its timeout. The connection has its own thread, so
+    // waiting longer than any navigation timeout blocks no other request.
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut bytes = Vec::new();
     let mut buf = [0u8; 1024];
     while bytes.len() <= 8192 && !bytes.windows(4).any(|x| x == b"\r\n\r\n") {
@@ -470,11 +516,16 @@ fn respond(
         && protocol == Some("HTTP/1.1")
         && first.next().is_none()
         && hosts == [host];
-    let route = if valid {
-        target.and_then(|t| snapshot.serve_path(t))
-    } else {
-        None
-    };
+    let asked = if valid { target.and_then(decode_target) } else { None };
+    if let Some(name) = &asked {
+        let mut log = snapshot.requested.lock().unwrap_or_else(|e| e.into_inner());
+        if log.paths.len() < MAX_LOGGED_REQUESTS || log.paths.contains(name) {
+            log.paths.insert(name.clone());
+        } else {
+            log.overflowed = true;
+        }
+    }
+    let route = asked.filter(|name| snapshot.served.contains(name));
     let (status, kind, body) = match route.as_deref() {
         Some(name) => ("200 OK", mime(name).unwrap(), snapshot.bytes(name).unwrap()),
         None => ("404 Not Found", "text/plain", b"Not found".as_slice()),

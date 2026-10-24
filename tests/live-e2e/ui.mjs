@@ -34,6 +34,7 @@ const DETECT_BADGE = '#impeccable-live-detect-badge';
 const DESIGN_TOGGLE = '#impeccable-live-design-toggle';
 const DESIGN_HOST = '#impeccable-live-design-host';
 const EXIT_BUTTON = '#impeccable-live-exit';
+const CONFIGURE_INPUT_ID = '#impeccable-live-input';
 const INSERT_INPUT_ID = '#impeccable-live-insert-input';
 const INSERT_CREATE_ID = '#impeccable-live-insert-create';
 const ANNOTATION_ID = '#impeccable-live-annot';
@@ -524,6 +525,28 @@ async function resetPickMode(page) {
 }
 
 /**
+ * Type the configure prompt the way a user does. The bar focuses its input
+ * after a pick, so the keys land wherever focus really is: a host focus trap
+ * that pulls focus back into its modal fails this (issue #851).
+ */
+export async function typeConfigurePrompt(page, prompt) {
+  await page.waitForFunction(
+    (sel) => {
+      const input = window.__impeccableLiveQuery(sel);
+      return Boolean(input) && window.__IMPECCABLE_LIVE_CHROME_CORE__?.activeElementDeep?.() === input;
+    },
+    CONFIGURE_INPUT_ID,
+    { timeout: 5_000 },
+  );
+  await page.keyboard.type(prompt);
+  await page.waitForFunction(
+    ({ sel, value }) => window.__impeccableLiveQuery(sel)?.value === value,
+    { sel: CONFIGURE_INPUT_ID, value: prompt },
+    { timeout: 5_000 },
+  );
+}
+
+/**
  * Set the variant count by clicking the count button (cycles 2 → 3 → 4 → 2).
  * Default is 3. If the desired count is already showing, this is a no-op.
  */
@@ -883,6 +906,22 @@ export async function openTunePanel(page, { timeout = 5_000 } = {}) {
     (sel) => (window.__impeccableLiveQuery(sel)?.querySelectorAll(':scope > div > div').length || 0) > 0,
     PARAMS_PANEL_ID,
     { timeout },
+  );
+}
+
+/** Close Tune without changing variants or accepting the current choice. */
+export async function closeTunePanel(page) {
+  await installLiveQueryHelpers(page);
+  const alreadyClosed = await page.evaluate(
+    (sel) => window.__impeccableLiveQuery(sel)?.style.pointerEvents === 'none',
+    PARAMS_PANEL_ID,
+  );
+  if (alreadyClosed) return;
+  await clickLiveControl(page, TUNE_BUTTON);
+  await page.waitForFunction(
+    (sel) => window.__impeccableLiveQuery(sel)?.style.pointerEvents === 'none',
+    PARAMS_PANEL_ID,
+    { timeout: 5_000 },
   );
 }
 

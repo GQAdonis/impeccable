@@ -14,7 +14,8 @@ describe('skill reference authoring contracts', () => {
     assert.match(recordDecision, /development-only contract/);
     assert.match(recordDecision, /under `## Direction contract` in the relevant surface brief/);
     assert.match(recordDecision, /read the brief once more/i);
-    assert.match(recordDecision, /all six contract blocks and the seed key/);
+    assert.match(recordDecision, /all six contract blocks and the seed reference/);
+    assert.match(recordDecision, /SEED REFERENCE concept-seed printed .*never the raw seed key/);
 
     for (const block of ['THESIS', 'OWN-WORLD', 'STORY', 'FIRST VIEWPORT', 'FORM', 'FINISH']) {
       assert.match(recordDecision, new RegExp(`${block}:`));
@@ -40,6 +41,17 @@ describe('skill reference authoring contracts', () => {
     assert.doesNotMatch(newWork, /grep the built output/);
     assert.doesNotMatch(newWork, /emitted markup/);
     assert.doesNotMatch(newWork, /first child of the document's body/);
+  });
+
+  it('skips the detector and its degraded banner on native critique targets', () => {
+    const critique = readFileSync(join(ROOT, 'skill/reference/critique.md'), 'utf-8').replace(/\r\n?/g, '\n');
+    const orchestration = critique.match(/### Assessment Orchestration\n([\s\S]*?)\n<codex>/)?.[1] ?? '';
+
+    assert.match(orchestration, /\*\*Native platforms\*\* \(`ios` \/ `android` \/ `adaptive`\): Assessment B does not apply/);
+    assert.match(orchestration, /skip both sub-agent gates below, the Codex permission question included/);
+    assert.match(critique, /Native platforms run A alone \(see Assessment Orchestration\)/);
+    assert.match(critique, /- Native: `Method: design review only \(detector not applicable, native platform\)`/);
+    assert.match(critique, /write `not applicable \(native platform\)` instead/);
   });
 
   it('keeps reduced-motion guidance on the animation build path', () => {
@@ -68,6 +80,28 @@ describe('skill reference authoring contracts', () => {
     assert.doesNotMatch(polish, /git status|git log/);
   });
 
+  it('routes visual decision fallback through wait capability and start failure', () => {
+    const newWork = readFileSync(join(ROOT, 'skill/reference/new-work.md'), 'utf-8').replace(/\r\n?/g, '\n');
+    const visualDecisionPage = newWork.match(
+      /A harness that can leave a shell blocked[\s\S]*?<!-- rule:skill-visual-decision-page -->/,
+    )?.[0] ?? '';
+
+    assert.match(visualDecisionPage, /cannot hold a blocking `--wait`/);
+    assert.match(visualDecisionPage, /without starting the page/);
+    assert.match(visualDecisionPage, /structured tool/);
+    assert.match(visualDecisionPage, /first reply/);
+    assert.match(visualDecisionPage, /exit code 2 from starting it/);
+    assert.match(visualDecisionPage, /wait check before starting/);
+    // Codex's exec_command returns a still-running --wait as a pollable session;
+    // that is not a harness that backgrounds the command away (astra/sol, 2026-10-04).
+    assert.match(visualDecisionPage, /session you can poll holds the wait/);
+    assert.match(visualDecisionPage, /rerun `--wait` only after it exits without an answer/);
+    assert.doesNotMatch(
+      visualDecisionPage,
+      /only exit code 2 from starting it routes the decision to the structured tool; that exit is the fallback/,
+    );
+  });
+
   it('keeps touch-gesture verification in the adapt, audit, and harden references', () => {
     const adapt = readFileSync(join(ROOT, 'skill/reference/adapt.md'), 'utf-8').replace(/\r\n?/g, '\n');
     const audit = readFileSync(join(ROOT, 'skill/reference/audit.md'), 'utf-8').replace(/\r\n?/g, '\n');
@@ -88,5 +122,34 @@ describe('skill reference authoring contracts', () => {
     assert.match(edgeCases, /\*\*Interrupted gestures\*\*[\s\S]*works without a reload/);
     assert.match(edgeCases, /clear the dragging state and release capture/);
     assert.match(verifyHardening, /\*\*Interrupted gestures\*\*/);
+  });
+
+  it('keeps audit score-table dimensions aligned with their numbered sections', () => {
+    for (const filename of ['audit.md', 'audit.native.md']) {
+      const audit = readFileSync(join(ROOT, `skill/reference/${filename}`), 'utf-8').replace(/\r\n?/g, '\n');
+      const sections = [...audit.matchAll(/^### ([1-5])\. (.+?)(?: \([^\n]+\))?$/gm)].map((match) => [
+        match[1],
+        match[2],
+      ]);
+      const scores = [...audit.matchAll(/^\| ([1-5]) \| ([^|]+?) \|/gm)].map((match) => [
+        match[1],
+        match[2].trim(),
+      ]);
+
+      assert.deepEqual(scores, sections, filename);
+    }
+  });
+});
+
+describe('mode rule files', () => {
+  it('each shipped mode file has exactly the Directions and Comps sections the engine prints', () => {
+    for (const mode of ['persuade', 'operate', 'read']) {
+      const text = readFileSync(join(ROOT, `skill/reference/mode-${mode}.md`), 'utf-8').replace(/\r\n?/g, '\n');
+      const headings = text.split('\n').filter((line) => line.startsWith('## '));
+      assert.deepEqual(headings, ['## Directions', '## Comps'], `mode-${mode}.md`);
+      for (const section of text.split(/^## (?:Directions|Comps)\n/m).slice(1)) {
+        assert.ok(section.trim().length > 200, `mode-${mode}.md has an empty or stub section`);
+      }
+    }
   });
 });

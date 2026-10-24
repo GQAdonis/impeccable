@@ -14,10 +14,13 @@ use crate::adapters::{
     check_element_colors, check_element_glow, check_element_gpt_border_shadow,
     check_element_hero_eyebrow, check_element_hover_contrast, check_element_icon_tile,
     check_element_italic_serif, check_element_motion, check_element_oversized_h1,
-    check_element_radial_spotlight, check_kicker_above_heading_from_doc,
-    check_numbered_section_labels_from_doc, scoped_ignore_active,
+    check_element_radial_spotlight, check_element_stripe_child,
+    check_kicker_above_heading_from_doc, check_numbered_section_labels_from_doc,
+    scoped_ignore_active,
 };
-use crate::background::{resolve_background, resolve_border_radius_px, sv};
+use crate::background::{
+    resolve_background, resolve_border_radius_scalar_px, resolve_side_accent_corners, sv,
+};
 use crate::cascade::{build_static_style_map, collect_static_css_text};
 use crate::dom::{StaticDocument, StaticElement};
 use crate::page::{
@@ -26,8 +29,10 @@ use crate::page::{
 };
 use crate::profile::{self, Meta, ProfileSink};
 use crate::quality::{check_element_quality, check_page_quality_from_doc, pf0};
+use impeccable_core::checks::css_scan::{side_stripe_index, CssHostIndex};
 use impeccable_core::checks::html_patterns::{check_html_patterns, HtmlPatternCorpora};
-use impeccable_core::checks::rules::RuleHit;
+use impeccable_core::checks::row_stripe::scan_css_text_for_row_stripe;
+use impeccable_core::checks::rules::{is_rounded_away_from_side, RuleHit, SafeTagTextSeen};
 use impeccable_core::findings::{try_finding, Finding};
 use impeccable_core::inline_ignores::apply_inline_ignores;
 use impeccable_core::page::is_full_page;
@@ -44,6 +49,11 @@ pub trait DesignSystemHook {
     fn collect_static(&self, doc: &StaticDocument, file_path: &str) -> Vec<Finding>;
     /// JS `mergeDesignSystemFindings(staticDesignFindings, sourceDesignFindings)`.
     fn merge(&self, static_findings: Vec<Finding>, source_findings: Vec<Finding>) -> Vec<Finding>;
+    /// Drop the findings of checks the design system switches off (the
+    /// purple forms of ai-color-palette when DESIGN.md declares a purple).
+    /// Runs over every built-in finding, before a rule pack and inline
+    /// ignores.
+    fn drop_switched_off(&self, _findings: &mut Vec<Finding>) {}
 }
 
 /// JS `runTextContentAnalyzers(html, filePath, options)` from the regex
@@ -80,6 +90,10 @@ pub struct DetectHtmlOptions<'a> {
     /// Sink for the JS `process.stderr.write` notices (unreadable linked
     /// stylesheets); `None` drops them.
     pub warn: Option<&'a dyn Fn(&str)>,
+    /// Whether `detector.ignoreFiles` waives a linked stylesheet (given its
+    /// resolved path). It is still read for the cascade but leaves the
+    /// page-level pattern scan; `None` keeps every linked sheet in.
+    pub ignored_linked_stylesheet: Option<&'a dyn Fn(&str) -> bool>,
     /// A rule pack's static-document hook: rules over the parsed page.
     pub static_rule_pack: Option<&'static dyn StaticRulePack>,
     /// The same pack's engine-wide text hook. An HTML file gets **one** pack
@@ -107,8 +121,10 @@ const STATIC_ELEMENT_RULES: &[(&str, &str)] = &[
     ("color-rules", "*"),
     ("hover-color-rules", "*"),
     ("dark-glow", "*"),
+    ("hard-offset-shadow", "*"),
     ("motion-rules", "*"),
     ("icon-tile-stack", "h1,h2,h3,h4,h5,h6"),
+    ("stripe-child", "div,span"),
     ("italic-serif-display", "h1,h2"),
     ("hero-eyebrow-chip", "h1"),
     ("broken-image", "img"),
@@ -119,28 +135,35 @@ const STATIC_ELEMENT_RULES: &[(&str, &str)] = &[
     ("radial-spotlight-glow", "*"),
 ];
 
-fn run_rule(rule_id: &str, el: &StaticElement<'_>, tag: &str) -> Vec<RuleHit> {
+fn run_rule(
+    rule_id: &str,
+    el: &StaticElement<'_>,
+    tag: &str,
+    color_seen: &mut SafeTagTextSeen,
+) -> Vec<RuleHit> {
     let style = el.style();
     match rule_id {
         "border-rules" => {
-            let radius = resolve_border_radius_px(style, pf0(sv(style, "width")));
+            let radius = resolve_border_radius_scalar_px(style, pf0(sv(style, "width")));
             check_element_borders(tag, style, radius, el)
         }
-        "color-rules" => check_element_colors(el, style, tag, None),
+        "color-rules" => check_element_colors(el, style, tag, None, color_seen),
         "hover-color-rules" => check_element_hover_contrast(el, style, tag),
         "dark-glow" => {
             let base = el.parent_element().unwrap_or(*el);
             check_element_glow(style, resolve_background(&base, None))
         }
+        "hard-offset-shadow" => crate::adapters::check_element_hard_offset_shadow(el),
         "motion-rules" => check_element_motion(tag, style),
         "icon-tile-stack" => check_element_icon_tile(el, tag),
+        "stripe-child" => check_element_stripe_child(el, style),
         "italic-serif-display" => check_element_italic_serif(el, style, tag),
         "hero-eyebrow-chip" => check_element_hero_eyebrow(el, style, tag),
         "broken-image" => check_element_broken_image(el),
         "quality-rules" => check_element_quality(el, style, tag),
         "oversized-h1" => check_element_oversized_h1(el, tag),
         "clipped-overflow-container" => check_element_clipped_overflow(el, style),
-        "gpt-thin-border-wide-shadow" => check_element_gpt_border_shadow(style),
+        "gpt-thin-border-wide-shadow" => check_element_gpt_border_shadow(el, style),
         "radial-spotlight-glow" => check_element_radial_spotlight(el, style),
         _ => Vec::new(),
     }
@@ -207,8 +230,20 @@ pub fn detect_html_source(
         Meta::new("parse-html", "parse-document", fp),
         || StaticDocument::parse(html),
     );
-    let css_text = collect_static_css_text(&doc, &file_dir, profile, fp, options.warn);
+    let (css_text, pattern_css_text) = collect_static_css_text(
+        &doc,
+        &file_dir,
+        profile,
+        fp,
+        options.warn,
+        options.ignored_linked_stylesheet,
+    );
     build_static_style_map(&mut doc, css_text.as_str(), profile, fp);
+    // A stylesheet the engine could not read may round any card it never saw
+    // a radius for; the side-accent gate keeps those findings.
+    if crate::cascade::has_unread_stylesheet(&doc, &file_dir) {
+        doc.set_unread_stylesheet();
+    }
     let doc = doc;
 
     let mut findings: Vec<Finding> = Vec::new();
@@ -216,19 +251,39 @@ pub fn detect_html_source(
 
     for (rule_id, selector) in STATIC_ELEMENT_RULES {
         let elements = doc.query_selector_all(selector);
+        // One document, one set of already-reported SAFE_TAGS text colours.
+        let mut color_seen = SafeTagTextSeen::default();
         for el in &elements {
             let tag = el.tag_lower();
             let hits = profile::findings(
                 profile,
                 Meta::new("element", rule_id, fp),
                 |h: &RuleHit| h.id.as_str(),
-                || run_rule(rule_id, el, &tag),
+                || run_rule(rule_id, el, &tag, &mut color_seen),
             );
             for h in hits {
                 if scoped_ignore_active(el, &h.id) {
                     continue;
                 }
-                if let Some(f) = mk(&h.id, &h.snippet) {
+                // A bounce by name whose keyframes the stylesheet shows and
+                // that only pulse (a loader dot scaling from nothing to its
+                // size and back) neither moves nor overshoots.
+                if h.id == "bounce-easing"
+                    && h.snippet.strip_prefix("animation: ").is_some_and(|names| {
+                        impeccable_core::checks::css_scan::bounce_names_only_pulse(names, |name| {
+                            impeccable_core::checks::css_scan::css_keyframes_only_pulse(&css_text, name)
+                        })
+                    })
+                {
+                    continue;
+                }
+                if let Some(mut f) = mk(&h.id, &h.snippet) {
+                    // A hit's own severity (a contrast ratio just under its
+                    // bar) overrides the registry's.
+                    if let Some(sev) = h.severity.filter(|s| !s.is_empty()) {
+                        f.severity = sev;
+                        impeccable_core::findings::derive_advisory_flag(&mut f);
+                    }
                     findings.push(f);
                 }
             }
@@ -260,16 +315,31 @@ pub fn detect_html_source(
                 f,
             )
         };
+        let flat_type_severity = crate::page::flat_type_hierarchy_severity_for_doc(&doc);
+        for h in page("typography-rules", &|| check_static_page_typography(&doc)) {
+            if let Some(mut f) = mk(&h.id, &h.snippet) {
+                if h.id == "flat-type-hierarchy" {
+                    if let Some(sev) = flat_type_severity {
+                        f.severity = sev.to_string();
+                        impeccable_core::findings::derive_advisory_flag(&mut f);
+                    }
+                }
+                findings.push(f);
+            }
+        }
         let mut push_hits = |hits: Vec<RuleHit>| {
             for h in hits {
-                if let Some(f) = mk(&h.id, &h.snippet) {
+                if let Some(mut f) = mk(&h.id, &h.snippet) {
+                    // A page check's own severity (an inner card in a
+                    // mockup) overrides the registry's.
+                    if let Some(sev) = h.severity.filter(|s| !s.is_empty()) {
+                        f.severity = sev;
+                        impeccable_core::findings::derive_advisory_flag(&mut f);
+                    }
                     findings.push(f);
                 }
             }
         };
-        push_hits(page("typography-rules", &|| {
-            check_static_page_typography(&doc)
-        }));
         push_hits(page("kicker-above-heading", &|| {
             check_kicker_above_heading_from_doc(&doc)
         }));
@@ -298,7 +368,7 @@ pub fn detect_html_source(
                 class_attr_parts.push(c.to_string());
             }
         }
-        let mut style_parts = vec![css_text.clone()];
+        let mut style_parts = vec![pattern_css_text];
         style_parts.extend(style_attr_parts);
         let corpora = HtmlPatternCorpora {
             style_text: style_parts.join("\n"),
@@ -311,11 +381,15 @@ pub fn detect_html_source(
             || {
                 check_html_patterns(html, Some(&corpora))
                     .into_iter()
-                    .filter(|item| item.id != "bounce-easing" && item.id != "layout-transition")
+                    .filter(|item| item.id != "bounce-easing")
                     .collect()
             },
         );
+        // The style text's rule blocks, read once for every stripe no element
+        // on the page matches.
+        let host_index = once_cell::unsync::OnceCell::new();
         for f in pattern_hits {
+            let mut hosts = Vec::new();
             if let Some(selector) = f.selector.as_deref() {
                 let stripped = PSEUDO_STRIP_RE.replace_all(selector, "");
                 let stripped = impeccable_core::js::trim(&stripped);
@@ -329,6 +403,28 @@ pub fn detect_html_source(
                     {
                         continue;
                     }
+                    hosts = matches;
+                }
+            }
+            // A stripe on any edge from the style-text scans reports only
+            // on a card rounded away from it: read off the cascade for the
+            // elements the rule paints, else off the host rule's own
+            // declarations when no element on the page matches.
+            if let Some(side) = side_stripe_index(&f) {
+                let rounded = if hosts.is_empty() {
+                    host_index
+                        .get_or_init(|| CssHostIndex::new(&corpora.style_text))
+                        .side_stripe_on_rounded_host(&f)
+                } else {
+                    hosts.iter().any(|el| {
+                        let style = el.style();
+                        let corners =
+                            resolve_side_accent_corners(el, style, pf0(sv(style, "width")));
+                        is_rounded_away_from_side(corners.as_ref(), side)
+                    })
+                };
+                if !rounded {
+                    continue;
                 }
             }
             if let Some(mut item) = mk(&f.id, &f.snippet) {
@@ -336,6 +432,57 @@ pub fn detect_html_source(
                     item.severity = sev.clone();
                 }
                 impeccable_core::findings::derive_advisory_flag(&mut item);
+                findings.push(item);
+            }
+        }
+
+        // A side stripe on a status row or cell, which the card scans above
+        // skip: it reports when the page has a row or cell it paints.
+        let row_hits = profile::findings(
+            profile,
+            Meta::new("page", "row-stripe", fp),
+            |f: &impeccable_core::checks::css_scan::PatternFinding| f.id.as_str(),
+            || scan_css_text_for_row_stripe(&corpora.style_text, None),
+        );
+        for f in row_hits {
+            let Some(selector) = f.selector.as_deref() else { continue };
+            // The selector as written when the engine reads it, so a
+            // `:not()` keeps excluding; stripped of what it cannot read
+            // otherwise.
+            let stripped = PSEUDO_STRIP_RE.replace_all(selector, "");
+            let query = if doc.compile(selector).is_ok() {
+                selector
+            } else {
+                impeccable_core::js::trim(&stripped)
+            };
+            if doc.compile(query).is_err() {
+                continue;
+            }
+            // A row by class only that may be rounded (another rule's
+            // radius, or one the engine cannot see) is a card, and the card
+            // scans above report it: a table or ARIA row or cell is a row
+            // whatever its corners.
+            let hosts: Vec<_> = doc
+                .query_selector_all(query)
+                .into_iter()
+                .filter(|el| {
+                    let tag = el.tag_lower();
+                    let role = el.get_attribute("role").unwrap_or("").to_ascii_lowercase();
+                    if matches!(tag.as_str(), "tr" | "td" | "th")
+                        || matches!(role.as_str(), "row" | "cell" | "gridcell" | "rowheader")
+                    {
+                        return true;
+                    }
+                    let style = el.style();
+                    resolve_side_accent_corners(el, style, pf0(sv(style, "width"))).is_some_and(|c| {
+                        [c.top_left, c.top_right, c.bottom_right, c.bottom_left].iter().all(|r| *r <= 0.0)
+                    })
+                })
+                .collect();
+            if hosts.is_empty() || hosts.iter().all(|el| scoped_ignore_active(el, &f.id)) {
+                continue;
+            }
+            if let Some(item) = mk(&f.id, &f.snippet) {
                 findings.push(item);
             }
         }
@@ -353,6 +500,10 @@ pub fn detect_html_source(
                 }
             }
         }
+    }
+
+    if let Some(ds) = options.design_system {
+        ds.drop_switched_off(&mut findings);
     }
 
     // A rule pack sees the page after every built-in pass (element rules, the
@@ -394,7 +545,7 @@ pub fn unsupported_selectors(html: &str, file_path: &Path) -> Vec<String> {
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
     let mut doc = StaticDocument::parse(html);
-    let css_text = collect_static_css_text(&doc, &file_dir, None, &file_str, None);
+    let (css_text, _) = collect_static_css_text(&doc, &file_dir, None, &file_str, None, None);
     build_static_style_map(&mut doc, &css_text, None, &file_str);
     doc.unsupported_selectors()
 }

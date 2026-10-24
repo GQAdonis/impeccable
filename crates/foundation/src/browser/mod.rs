@@ -51,8 +51,11 @@ impl BrowserFinding {
         }
     }
     /// `{ type: f.id, detail: f.snippet }` from a Section 3 hit.
+    /// The hit's own severity, when it carries one, travels with it.
     pub fn from_hit(hit: &crate::rules::types::RuleHit) -> Self {
-        BrowserFinding::new(hit.id.clone(), hit.snippet.clone())
+        let mut f = BrowserFinding::new(hit.id.clone(), hit.snippet.clone());
+        f.severity = hit.severity.clone();
+        f
     }
     /// `{ type: f.id, detail: f.snippet }` from a measures Finding.
     pub fn from_measure(f: &crate::css::measures::Finding) -> Self {
@@ -157,6 +160,14 @@ pub struct BrowserConfig {
     /// applies `|| 80`).
     #[serde(default)]
     pub line_length_max: Option<serde_json::Value>,
+    /// Rules whose findings the host removes from the report after the scan
+    /// (the CLI's `ignoreRules`, a rule outside every requested `--scope`).
+    /// Read in any mode, and only where one rule's finding stands in for
+    /// another's: a finding nobody will see speaks for nothing (a
+    /// `low-contrast` finding that vanishing ink would let take the place of
+    /// the element's size findings). No finding is filtered by it here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreported_rules: Vec<String>,
     /// The installed rule pack, when the host linked one in
     /// ([`crate::rule_pack`]). Not part of the JSON config: a pack is a Rust
     /// value, so it is skipped in both directions and a config parsed from
@@ -201,6 +212,19 @@ pub struct HiddenTextMeasure {
     #[serde(with = "crate::js::json_number")]
     pub hidden_chars: f64,
     pub hidden_samples: Vec<String>,
+    /// Text inside sliders that never started (every slide hidden), left
+    /// out of both counts: whether a visitor meets it is a question about
+    /// the capture, not the page (corpus decision r6-t6-hidden-scroll-linked).
+    /// Omitted from the JSON when zero.
+    #[serde(default, skip_serializing_if = "is_zero", with = "crate::js::json_number")]
+    pub unstarted_slider_chars: f64,
+    /// Up to three of those sliders' text, 40 characters each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstarted_slider_samples: Vec<String>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// The result of `collectBrowserFindings()`: the group map in insertion

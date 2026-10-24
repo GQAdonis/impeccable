@@ -4,8 +4,11 @@
 //! line matchers, page analyzers, dedupe, and inline ignores.
 
 use impeccable_core::checks::css_scan::{
-    scan_css_text_for_grid_background, scan_css_text_for_pseudo_stripe,
+    scan_css_text_for_grid_background, scan_css_text_for_pseudo_stripe, side_stripe_index,
+    CssHostIndex, CustomProps,
 };
+use impeccable_core::checks::row_stripe::scan_css_text_for_row_stripe;
+use impeccable_core::checks::rules::DeclaredCorners;
 use impeccable_core::findings::{finding, Finding};
 use impeccable_core::inline_ignores::apply_inline_ignores;
 use impeccable_core::js::{self, ci, number_to_string, string_to_number};
@@ -15,8 +18,11 @@ use impeccable_core::rule_pack::RulePack;
 use crate::design_system::{check_source_design_system, DesignSystem};
 use crate::profiler::{profile_findings, profile_step, DetectorProfile, ProfileMeta};
 use crate::regex_matchers::{
-    analyzer_rule_id, is_neutral_authored_color, MatchCtx, REGEX_ANALYZERS, REGEX_MATCHERS,
-    TEXT_CONTENT_ANALYZER_IDS,
+    analyzer_rule_id, is_neutral_authored_color, sass_sheet_corners,
+    is_stripe_child_match, side_tab_known_square_in_sheet, side_tab_markup_known_square,
+    side_tab_rounded_in_scope, style_index_text,
+    ElementSource, MatchCtx, Scope, SourceText,
+    REGEX_ANALYZERS, REGEX_MATCHERS, TEXT_CONTENT_ANALYZER_IDS,
 };
 use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
 
@@ -29,6 +35,10 @@ pub struct TextOptions<'a> {
     pub inline_ignores: bool,
     /// An installed rule pack's text hook; `None` runs the built-ins only.
     pub rule_pack: Option<&'static dyn RulePack>,
+    /// Custom properties declared elsewhere in the project (its token
+    /// sheets), so a stripe coloured `var(--danger)` in a component reads
+    /// the colour the token holds. `None` reads the file's own only.
+    pub tokens: Option<&'a CustomProps>,
 }
 
 const PAGE_ANALYZER_EXTS: &[&str] = &[".html", ".htm", ".astro", ".vue", ".svelte"];
@@ -617,6 +627,152 @@ pub fn strip_js_comments(content: &str, jsx: bool) -> String {
     output
 }
 
+/// A markup-only view using the comment scanner's literal and JSX parsers.
+/// Code literals are blanked; JSX attributes/text and template expressions
+/// containing real elements remain visible. Other rules keep their original view.
+fn mask_js_literals(content: &str, jsx: bool) -> String {
+    struct Mask<'a> {
+        chars: &'a [char],
+        hidden: Vec<bool>,
+        jsx: bool,
+    }
+    impl Mask<'_> {
+        fn hide(&mut self, start: usize, end: usize) {
+            self.hidden[start..end].fill(true);
+        }
+        fn template(&mut self, start: usize) -> usize {
+            let mut p = start + 1;
+            let mut text = start;
+            while p < self.chars.len() {
+                match self.chars[p] {
+                    '\\' => p = (p + 2).min(self.chars.len()),
+                    '`' => {
+                        self.hide(text, p + 1);
+                        return p + 1;
+                    }
+                    '$' if self.chars.get(p + 1) == Some(&'{') => {
+                        self.hide(text, p + 2);
+                        p = self.code(p + 2, true);
+                        text = p;
+                    }
+                    _ => p += 1,
+                }
+            }
+            self.hide(text, p);
+            p
+        }
+        fn element(&mut self, start: usize, tag: ParsedJsxTag) -> usize {
+            let mut p = start + 1;
+            // Literal attributes belong to markup. Expressions can contain
+            // code strings, regexes, or nested JSX and need the code scanner.
+            while p < tag.end {
+                match self.chars[p] {
+                    '\'' | '"' => p = find_quoted_string_end(self.chars, p, self.chars[p])
+                        .map(|end| end + 1).unwrap_or(tag.end),
+                    '{' => p = self.code(p + 1, true),
+                    _ => p += 1,
+                }
+            }
+            p = tag.end + 1;
+            if tag.self_closing || tag.closing { return p; }
+            while p < self.chars.len() {
+                if self.chars[p] == '<' {
+                    if let Some(child) = parse_jsx_tag(self.chars, p) {
+                        if child.closing && child.name == tag.name { return child.end + 1; }
+                        p = self.element(p, child);
+                        continue;
+                    }
+                } else if self.chars[p] == '{' {
+                    p = self.code(p + 1, true);
+                    continue;
+                }
+                p += 1;
+            }
+            p
+        }
+        fn code(&mut self, start: usize, expression: bool) -> usize {
+            let mut p = start;
+            let mut sig = Significant::default();
+            let mut braces = Vec::new();
+            let mut parens = Vec::new();
+            let mut last_brace = "";
+            while p < self.chars.len() {
+                let ch = self.chars[p];
+                let next = self.chars.get(p + 1).copied();
+                if ch == '/' && matches!(next, Some('/') | Some('*')) {
+                    let end = if next == Some('/') {
+                        self.chars[p..].iter().position(|c| *c == '\n')
+                            .map(|end| p + end).unwrap_or(self.chars.len())
+                    } else {
+                        find_sub(self.chars, p + 2, &['*', '/'])
+                            .map(|end| end + 2).unwrap_or(self.chars.len())
+                    };
+                    self.hide(p, end);
+                    p = end;
+                    continue;
+                }
+                if matches!(ch, '\'' | '"') {
+                    let end = find_quoted_string_end(self.chars, p, ch)
+                        .map(|end| end + 1).unwrap_or(self.chars.len());
+                    self.hide(p, end);
+                    p = end;
+                    sig.record(')');
+                    continue;
+                }
+                if ch == '`' {
+                    p = self.template(p);
+                    sig.record(')');
+                    continue;
+                }
+                if ch == '/' && sig.regex_can_start(last_brace) {
+                    if let Some(end) = find_regex_literal_end(self.chars, p) {
+                        self.hide(p, end + 1);
+                        p = end + 1;
+                        sig.record(')');
+                        continue;
+                    }
+                }
+                if self.jsx && ch == '<' && sig.regex_can_start(last_brace) {
+                    if let Some(tag) = parse_jsx_tag(self.chars, p) {
+                        p = self.element(p, tag);
+                        sig.record(')');
+                        continue;
+                    }
+                }
+                if ch == '{' {
+                    braces.push(sig.brace_kind(false, true));
+                } else if ch == '}' {
+                    if expression && braces.is_empty() { return p + 1; }
+                    last_brace = braces.pop().unwrap_or("");
+                } else if ch == '(' {
+                    parens.push(matches!(sig.current_word.as_str(), "if" | "while" | "for" | "with" | "switch" | "catch"));
+                } else if ch == ')' && parens.pop() == Some(true) {
+                    // A control condition is followed by a statement, where
+                    // `/.../` is a regex, unlike division after a function call.
+                    sig.record(';');
+                    p += 1;
+                    continue;
+                }
+                sig.record(ch);
+                p += 1;
+            }
+            p
+        }
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let mut mask = Mask { chars: &chars, hidden: vec![false; chars.len()], jsx };
+    mask.code(0, false);
+    let mut out = String::with_capacity(content.len());
+    for (ch, hidden) in chars.iter().zip(mask.hidden) {
+        if hidden && !matches!(ch, '\n' | '\r') {
+            out.extend(std::iter::repeat(' ').take(ch.len_utf8()));
+        } else {
+            out.push(*ch);
+        }
+    }
+    out
+}
+
 re!(CSS_COMMENT_RE, format!("/\\*{ANY}*?\\*/"));
 
 /// JS `stripCssComments`: blank comment bodies (each UTF-16 unit that is not
@@ -1115,9 +1271,13 @@ pub fn scan_inset_stripe_css(
     raw_content: &str,
     file_path: &str,
     line_offset: usize,
+    sheet: &FileSheet,
 ) -> Vec<Finding> {
     let content = strip_css_comments(raw_content);
     let mut findings = Vec::new();
+    // Read the stylesheet's rule blocks once, and only when a side stripe
+    // needs its host's corners.
+    let host_index = once_cell::unsync::OnceCell::new();
     for m in RULE_RE.captures_iter(&content) {
         let g1 = m.get(1).unwrap();
         let sel_raw = g1.as_str();
@@ -1208,6 +1368,21 @@ pub fn scan_inset_stripe_css(
             } else {
                 "bottom"
             };
+            // A stripe on any edge drops only on a box known square.
+            let side = match edge {
+                "left" => Some(3),
+                "right" => Some(1),
+                "top" => Some(0),
+                _ => Some(2),
+            };
+            if let Some(side) = side {
+                if host_index
+                    .get_or_init(|| CssHostIndex::new(&content))
+                    .is_rule_known_square(selector_start, &selector, side, &sheet.corners())
+                {
+                    continue;
+                }
+            }
             let line = line_offset + line_of_offset(&content, selector_start);
             let thickness = if ay == 0.0 { ax } else { ay };
             findings.push(finding(
@@ -1254,6 +1429,152 @@ fn split_layers(value: &str) -> Vec<String> {
     out
 }
 
+// ─── Whole-file radius reading ───────────────────────────────────────────────
+
+/// Every stylesheet a file carries, read for the side accent gate: the file
+/// itself for `.css`, `.scss`, `.sass` and `.less`, else its `<style>` blocks
+/// and CSS-in-JS templates together. Computed on the first stripe that needs
+/// it. A box no radius rule ties to is known square only when nothing here
+/// can round it: a class the element may carry could be any of them.
+pub struct FileSheet<'a> {
+    content: &'a str,
+    source: &'a str,
+    ext: String,
+    corners: once_cell::unsync::OnceCell<DeclaredCorners>,
+    style_text: once_cell::unsync::OnceCell<Option<(String, Vec<(usize, usize)>)>>,
+    style_sources: once_cell::unsync::OnceCell<String>,
+    imports_stylesheet: once_cell::unsync::OnceCell<bool>,
+}
+
+re!(
+    STYLESHEET_IMPORT_RE,
+    r#"(?i)\bimport\s*(?:[\w$*{}\s,]+?\s*from\s*)?\(?\s*['"][^'"\n]+\.(?:css|scss|sass|less|styl|stylus|pcss|postcss)(?:\?[^'"\n]*)?['"]|\brequire\s*\(\s*['"][^'"\n]+\.(?:css|scss|sass|less|styl|stylus|pcss|postcss)(?:\?[^'"\n]*)?['"]\s*\)|@import\b|<style\b[^>]*\bsrc\s*=|<link\b[^>]*\brel\s*=\s*['"]?stylesheet"#
+        .to_string()
+);
+re!(SASS_USE_RE, r#"@use\s+['"]([^'"\n]*)['"]"#.to_string());
+
+impl<'a> FileSheet<'a> {
+    /// `content` is the file as read, `source` the comment-blanked text the
+    /// matchers run over.
+    pub fn new(content: &'a str, source: &'a str, ext: &str) -> Self {
+        FileSheet {
+            content,
+            source,
+            ext: js::to_lower_case(ext),
+            corners: once_cell::unsync::OnceCell::new(),
+            style_text: once_cell::unsync::OnceCell::new(),
+            style_sources: once_cell::unsync::OnceCell::new(),
+            imports_stylesheet: once_cell::unsync::OnceCell::new(),
+        }
+    }
+
+    /// Whether the file brings in a stylesheet the reader does not follow: a
+    /// script `import` or `require` of a stylesheet (a CSS module too), an
+    /// `@import` or a non-`sass:` `@use` in its style text, a `<style src>`
+    /// block, or a `<link rel="stylesheet">`. Such a stylesheet could round
+    /// any class a markup tag carries.
+    pub fn imports_stylesheet(&self) -> bool {
+        *self.imports_stylesheet.get_or_init(|| {
+            STYLESHEET_IMPORT_RE.is_match(self.source)
+                || SASS_USE_RE
+                    .captures_iter(self.source)
+                    .any(|c| !c[1].starts_with("sass:"))
+        })
+    }
+
+    /// A component or script file's `<style>` blocks and CSS-in-JS templates
+    /// joined into one text: what a markup accent's classes are read against.
+    pub fn style_sources(&self) -> &str {
+        self.style_sources.get_or_init(|| {
+            let mut text = String::new();
+            for block in extract_style_blocks(self.content, &self.ext) {
+                text.push_str(&blank_css_line_comments(&strip_css_comments(&block.content)));
+                text.push('\n');
+            }
+            for block in extract_css_in_js(self.source, &self.ext) {
+                text.push_str(&strip_css_comments(&block.content));
+                text.push('\n');
+            }
+            for global in global_style_templates(self.source, &self.ext) {
+                text.push_str(&global);
+                text.push('\n');
+            }
+            text
+        })
+    }
+
+    /// For a component file (`.astro`, `.vue`, `.svelte`), the source with
+    /// every byte outside its `<style>` blocks blanked (newlines kept, so
+    /// offsets line up), and the byte spans of the blocks. The whole-file
+    /// matcher pass gates a declaration inside a block with it; the block
+    /// pass reports a line late, so the whole-file pass has to agree.
+    pub fn style_text(&self) -> Option<&(String, Vec<(usize, usize)>)> {
+        self.style_text
+            .get_or_init(|| {
+                if !matches!(self.ext.as_str(), ".astro" | ".vue" | ".svelte") {
+                    return None;
+                }
+                let spans: Vec<(usize, usize)> = STYLE_TAG_RE
+                    .captures_iter(self.source)
+                    .filter_map(|c| {
+                        let (tag, body) = (c.get(0)?, c.get(1)?);
+                        let opening = &self.source[tag.start()..body.start()];
+                        // An indented-Sass block is read by its own pass.
+                        (!SASS_STYLE_TAG_RE.is_match(opening)).then(|| (body.start(), body.end()))
+                    })
+                    .collect();
+                if spans.is_empty() {
+                    return None;
+                }
+                let mut text = String::with_capacity(self.source.len());
+                let mut at = 0usize;
+                let blank = |out: &mut String, part: &str| {
+                    for ch in part.chars() {
+                        if ch == '\n' {
+                            out.push('\n');
+                        } else {
+                            out.extend(std::iter::repeat(' ').take(ch.len_utf8()));
+                        }
+                    }
+                };
+                for &(start, end) in &spans {
+                    blank(&mut text, &self.source[at..start]);
+                    text.push_str(&self.source[start..end]);
+                    at = end;
+                }
+                blank(&mut text, &self.source[at..]);
+                Some((text, spans))
+            })
+            .as_ref()
+    }
+
+    /// [`CssHostIndex::sheet_corners`] over every stylesheet in the file.
+    pub fn corners(&self) -> DeclaredCorners {
+        *self.corners.get_or_init(|| {
+            let ext = self.ext.as_str();
+            if ext == ".sass" {
+                return sass_sheet_corners(self.source);
+            }
+            if CSS_LIKE_EXTS.contains(&ext) {
+                return CssHostIndex::new(self.source).sheet_corners();
+            }
+            let mut sheet = DeclaredCorners::default();
+            for block in extract_style_blocks(self.content, ext) {
+                let text = blank_css_line_comments(&strip_css_comments(&block.content));
+                sheet.raise_to(&CssHostIndex::new(&text).sheet_corners());
+            }
+            for block in extract_css_in_js(self.source, ext) {
+                let text = strip_css_comments(&block.content);
+                sheet.raise_to(&CssHostIndex::new(&text).sheet_corners());
+            }
+            for text in global_style_templates(self.source, ext) {
+                sheet.raise_to(&CssHostIndex::new(&text).sheet_corners());
+            }
+            sheet
+        })
+    }
+}
+
 // ─── Style block extraction ──────────────────────────────────────────────────
 
 /// An extracted CSS block and the 1-based line the JS records for it.
@@ -1261,11 +1582,18 @@ fn split_layers(value: &str) -> Vec<String> {
 pub struct Block {
     pub content: String,
     pub start_line: usize,
+    /// An indented-syntax block: a `<style lang="sass">` tag.
+    pub sass: bool,
 }
 
 re!(
     STYLE_TAG_RE,
     format!("<{s}[^>]*>({ANY}*?)</{s}>", s = ci("style"))
+);
+
+re!(
+    SASS_STYLE_TAG_RE,
+    r#"(?i)\blang\s*=\s*["']?sass["'\s>]"#.to_string()
 );
 
 /// JS: detect-text.mjs#extractStyleBlocks
@@ -1276,9 +1604,13 @@ pub fn extract_style_blocks(content: &str, ext: &str) -> Vec<Block> {
     }
     STYLE_TAG_RE
         .captures_iter(content)
-        .map(|m| Block {
-            content: m[1].to_string(),
-            start_line: line_of_offset(content, m.get(0).unwrap().start()) + 1,
+        .map(|m| {
+            let (tag, body) = (m.get(0).unwrap(), m.get(1).unwrap());
+            Block {
+                content: body.as_str().to_string(),
+                start_line: line_of_offset(content, tag.start()) + 1,
+                sass: SASS_STYLE_TAG_RE.is_match(&content[tag.start()..body.start()]),
+            }
         })
         .collect()
 }
@@ -1483,6 +1815,35 @@ fn find_css_in_js_templates(content: &str) -> Vec<Template> {
     templates
 }
 
+re!(
+    GLOBAL_STYLE_TEMPLATE_RE,
+    r"\b(?:createGlobalStyle|injectGlobal)\s*`|<style\b[^>]*>\s*\{\s*`".to_string()
+);
+
+/// The global style templates a script file carries that [`extract_css_in_js`]
+/// does not read: `createGlobalStyle` and `injectGlobal` templates, and a
+/// styled-jsx `<style>{`...`}` block. They can round a class a markup tag
+/// carries, so the side accent gate reads them with the file's other style
+/// text; no other rule scans them.
+fn global_style_templates(source: &str, ext: &str) -> Vec<String> {
+    if !CSS_IN_JS_EXTENSIONS.contains(&js::to_lower_case(ext).as_str())
+        || !GLOBAL_STYLE_TEMPLATE_RE.is_match(source)
+    {
+        return vec![];
+    }
+    let chars: Vec<char> = source.chars().collect();
+    GLOBAL_STYLE_TEMPLATE_RE
+        .find_iter(source)
+        .filter_map(|m| {
+            let tick = source[..m.end()].chars().count() - 1;
+            let end = find_template_literal_end(&chars, tick)?;
+            Some(strip_css_comments(
+                &chars[tick + 1..end].iter().collect::<String>(),
+            ))
+        })
+        .collect()
+}
+
 /// JS: detect-text.mjs#extractCSSinJS
 pub fn extract_css_in_js(content: &str, ext: &str) -> Vec<Block> {
     let ext = js::to_lower_case(ext);
@@ -1497,6 +1858,7 @@ pub fn extract_css_in_js(content: &str, ext: &str) -> Vec<Block> {
             Block {
                 content: chars[t.content_start..t.content_end].iter().collect(),
                 start_line: before.split('\n').count(),
+                sass: false,
             }
         })
         .collect()
@@ -1528,15 +1890,85 @@ pub fn run_regex_matchers(
     file_path: &str,
     line_offset: usize,
     block_context: bool,
+    sass: bool,
     profile: Option<&DetectorProfile>,
     phase: &str,
+    sheet: Option<&FileSheet>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let ext = ext_from_file_path(file_path);
+    // The image rule reads tags that may span lines, so it walks one joined
+    // text from each line's start, with JS/TS literals masked. Only it uses
+    // this view: other rules intentionally inspect strings (copy, CSS-in-JS,
+    // design tokens).
+    let image_source = once_cell::unsync::OnceCell::new();
+    // The joined text the side-tab scope reader walks, built once per file,
+    // and the stylesheet index over it, built on the first accent it gates.
+    let source = once_cell::unsync::OnceCell::new();
+    let index = once_cell::unsync::OnceCell::new();
+    let markup_index = once_cell::unsync::OnceCell::new();
     for matcher in REGEX_MATCHERS.iter() {
         let run = || {
             let mut matches = Vec::new();
+            let image = matcher.id == "broken-image";
+            if image
+                && (phase != "source"
+                    || !lines.iter().any(|l| {
+                        l.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"<img"))
+                    }))
+            {
+                return matches;
+            }
+            let mut image_cursor = 0;
             for (i, line) in lines.iter().enumerate() {
-                let ctxs: Vec<MatchCtx> = (matcher.find_all)(line);
+                let (line, ctxs): (&str, Vec<MatchCtx>) = if image {
+                    let (text, starts, markup) = image_source.get_or_init(|| {
+                        let joined = lines.join("\n");
+                        // Masking keeps every byte offset and newline.
+                        let text = if JS_SOURCE_EXTS.contains(&ext.as_str()) {
+                            mask_js_literals(&joined, matches!(ext.as_str(), ".js" | ".jsx" | ".tsx"))
+                        } else {
+                            joined
+                        };
+                        let mut starts = Vec::with_capacity(lines.len());
+                        let mut at = 0;
+                        for (i, l) in text.split('\n').enumerate() {
+                            starts.push(at);
+                            at += l.len() + usize::from(i + 1 < lines.len());
+                        }
+                        let jsx = matches!(ext.as_str(), ".js" | ".jsx" | ".tsx");
+                        let template = matches!(ext.as_str(), ".svelte" | ".vue" | ".astro");
+                        let css = CSS_LIKE_EXTS.contains(&ext.as_str());
+                        let markup = crate::regex_matchers::scan_markup_context(
+                            &text,
+                            crate::regex_matchers::MarkupScanOptions {
+                                jsx,
+                                expressions: jsx || template,
+                                nested_tags: jsx || ext == ".astro",
+                                raw_text: !JS_SOURCE_EXTS.contains(&ext.as_str()) && !css,
+                                markup: !css,
+                            },
+                        );
+                        (text, starts, markup)
+                    });
+                    let line_start = starts[i];
+                    let line_end = text[line_start..]
+                        .find('\n')
+                        .map(|end| line_start + end)
+                        .unwrap_or(text.len());
+                    (
+                        &text[line_start..line_end],
+                        crate::regex_matchers::find_broken_images_in_line(
+                            text,
+                            markup,
+                            &mut image_cursor,
+                            line_start,
+                            line_end,
+                        ),
+                    )
+                } else {
+                    (line, (matcher.find_all)(line))
+                };
                 if ctxs.is_empty() {
                     continue;
                 }
@@ -1548,11 +1980,63 @@ pub fn run_regex_matchers(
                     line.to_string()
                 };
                 for m in ctxs {
-                    if (matcher.test)(&m, &context) {
+                    let scope = Scope::in_file(
+                        &context,
+                        ElementSource {
+                            lines,
+                            source: &source,
+                            index: &index,
+                            i,
+                            block_context,
+                            sass,
+                            style_text: sheet.and_then(|sheet| sheet.style_text()),
+                        },
+                    );
+                    // A side accent drops only on a box known square: the
+                    // declarations around the match read square, and in
+                    // stylesheet text the stylesheet agrees.
+                    if (matcher.test)(&m, &scope)
+                        && (matcher.id != "broken-image"
+                            || crate::regex_matchers::image_source_is_missing(m.whole(), &ext))
+                        && (matcher.id != "side-tab" || is_stripe_child_match(&m) || {
+                            let source = source.get_or_init(|| SourceText::new(lines));
+                            side_tab_rounded_in_scope(&m, source, i, sass)
+                                || sheet.is_some_and(|sheet| {
+                                    match style_index_text(
+                                        block_context,
+                                        source,
+                                        i,
+                                        m.index,
+                                        sheet.style_text(),
+                                    ) {
+                                        Some(text) => !side_tab_known_square_in_sheet(
+                                            &m,
+                                            source,
+                                            i,
+                                            sass,
+                                            &index,
+                                            text,
+                                            &sheet.corners(),
+                                        ),
+                                        // Markup: the tag's classes against the
+                                        // file's style blocks and CSS-in-JS rules.
+                                        None => !side_tab_markup_known_square(
+                                            &m,
+                                            source,
+                                            i,
+                                            &markup_index,
+                                            sheet.style_sources(),
+                                            &sheet.corners(),
+                                            sheet.imports_stylesheet(),
+                                        ),
+                                    }
+                                })
+                        })
+                    {
                         matches.push(finding(
                             matcher.id,
                             file_path,
-                            &(matcher.fmt)(&m, &context),
+                            &(matcher.fmt)(&m, &scope),
                             (i + 1 + line_offset) as f64,
                         ));
                     }
@@ -1607,9 +2091,58 @@ pub fn run_text_content_analyzers(
     findings
 }
 
-fn pseudo_stripe_findings(text: &str, file_path: &str, line_offset: usize) -> Vec<Finding> {
+fn row_stripe_findings(
+    text: &str,
+    file_path: &str,
+    line_offset: usize,
+    tokens: Option<&CustomProps>,
+) -> Vec<Finding> {
+    scan_css_text_for_row_stripe(text, tokens)
+        .into_iter()
+        .map(|hit| {
+            let line = line_offset + line_of_offset(text, hit.index.unwrap_or(0));
+            finding(&hit.id, file_path, &hit.snippet, line as f64)
+        })
+        .collect()
+}
+
+/// Whether a card scan's side-tab snippet reports the stripe a row-stripe
+/// snippet (`<selectors> — <property> <n>px stripe on a row or cell …`)
+/// does: the inset scan's names the same selectors and thickness, a side
+/// border's the same property and width.
+fn same_stripe(card: &str, row: &str) -> bool {
+    let Some((selector, detail)) = row.split_once(" — ") else { return false };
+    let words: Vec<&str> = detail.split_whitespace().collect();
+    let Some(at) = words.iter().position(|w| w.ends_with("px")) else { return false };
+    let (prop, px) = (words[..at].join(" "), words[at]);
+    if prop == "inset box-shadow" {
+        let Some((card_selector, card_detail)) = card.split_once(" — ") else { return false };
+        let card_branches: Vec<&str> = card_selector.split(", ").collect();
+        return card_detail.starts_with(&format!("inset box-shadow {px} "))
+            && selector.split(", ").all(|b| card_branches.contains(&b));
+    }
+    // The border matcher's snippet is the declaration as written, spaced or not.
+    card.split_once(':').is_some_and(|(p, v)| {
+        js::trim(p) == prop && js::trim_start(v).split(|c: char| c.is_whitespace() || c == ';' || c == '}').next() == Some(px)
+    })
+}
+
+fn pseudo_stripe_findings(
+    text: &str,
+    file_path: &str,
+    line_offset: usize,
+    sheet: &FileSheet,
+) -> Vec<Finding> {
+    let host_index = once_cell::unsync::OnceCell::new();
     scan_css_text_for_pseudo_stripe(text)
         .into_iter()
+        // A stripe on any edge drops only on a host known square.
+        .filter(|hit| {
+            side_stripe_index(hit).is_none()
+                || !host_index
+                    .get_or_init(|| CssHostIndex::new(text))
+                    .side_stripe_known_square(hit, &sheet.corners())
+        })
         .map(|hit| {
             let line = line_offset + line_of_offset(text, hit.index.unwrap_or(0));
             finding(&hit.id, file_path, &hit.snippet, line as f64)
@@ -1630,14 +2163,31 @@ pub fn detect_text(content: &str, file_path: &str, options: &TextOptions) -> Vec
     let source = strip_css_in_js_comments(&comment_stripped, &ext);
     let lines: Vec<&str> = source.split('\n').collect();
     let css_like = CSS_LIKE_EXTS.contains(&ext.as_str());
+    let sheet = FileSheet::new(content, &source, &ext);
 
+    // The whole-file pass is stylesheet text in a stylesheet, and inside a
+    // component's `<style>` blocks; blocks and templates also get their own
+    // passes below.
     findings.extend(run_regex_matchers(
-        &lines, file_path, 0, css_like, profile, "source",
+        &lines,
+        file_path,
+        0,
+        css_like,
+        file_path.to_ascii_lowercase().ends_with(".sass"),
+        profile,
+        "source",
+        Some(&sheet),
     ));
 
+    // Side stripes on status rows and cells, which the card scans skip; kept
+    // apart until those have run so a stripe they report is not doubled.
+    let mut row_stripes: Vec<Finding> = Vec::new();
     if css_like {
-        findings.extend(scan_inset_stripe_css(content, file_path, 0));
-        findings.extend(pseudo_stripe_findings(content, file_path, 0));
+        findings.extend(scan_inset_stripe_css(content, file_path, 0, &sheet));
+        findings.extend(pseudo_stripe_findings(content, file_path, 0, &sheet));
+        // Comments blanked in place: a `//` line in a preprocessor sheet is
+        // not a rule.
+        row_stripes.extend(row_stripe_findings(&source, file_path, 0, options.tokens));
     }
 
     let grid_meta = ProfileMeta {
@@ -1683,18 +2233,28 @@ pub fn detect_text(content: &str, file_path: &str, options: &TextOptions) -> Vec
             file_path,
             block.start_line - 1,
             true,
+            block.sass,
             profile,
             "style-block",
+            Some(&sheet),
         ));
         findings.extend(scan_inset_stripe_css(
             &block_content,
             file_path,
             block.start_line - 2,
+            &sheet,
         ));
         findings.extend(pseudo_stripe_findings(
             &block_content,
             file_path,
             block.start_line - 2,
+            &sheet,
+        ));
+        row_stripes.extend(row_stripe_findings(
+            &block_content,
+            file_path,
+            block.start_line - 2,
+            options.tokens,
         ));
     }
 
@@ -1716,19 +2276,38 @@ pub fn detect_text(content: &str, file_path: &str, options: &TextOptions) -> Vec
             file_path,
             block.start_line - 1,
             true,
+            false,
             profile,
             "css-in-js",
+            Some(&sheet),
         ));
         findings.extend(scan_inset_stripe_css(
             &block_content,
             file_path,
             block.start_line - 1,
+            &sheet,
         ));
         findings.extend(pseudo_stripe_findings(
             &block_content,
             file_path,
             block.start_line - 1,
+            &sheet,
         ));
+        row_stripes.extend(row_stripe_findings(
+            &block_content,
+            file_path,
+            block.start_line - 1,
+            options.tokens,
+        ));
+    }
+    let cards = findings.len();
+    for stripe in row_stripes {
+        if !findings[..cards]
+            .iter()
+            .any(|f| f.antipattern == "side-tab" && f.line == stripe.line && same_stripe(&f.snippet, &stripe.snippet))
+        {
+            findings.push(stripe);
+        }
     }
 
     if let Some(ds) = options.design_system {
@@ -1776,6 +2355,8 @@ pub fn detect_text(content: &str, file_path: &str, options: &TextOptions) -> Vec
             ));
         }
     }
+
+    crate::design_system::drop_declared_purple_findings(&mut deduped, options.design_system);
 
     // A rule pack sees the file after every built-in matcher, analyzer, and
     // the dedupe, and before inline ignores: its rows are waivable with
@@ -1909,7 +2490,8 @@ function Thumb({ url }: { url?: string }) {
 
     #[test]
     fn css_in_js() {
-        let src = "const A = styled.div`\n  border-left: 4px solid red;\n`;\n";
+        let src =
+            "const A = styled.div`\n  border-left: 4px solid red;\n  border-radius: 8px;\n`;\n";
         let blocks = extract_css_in_js(src, ".tsx");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].start_line, 1);
@@ -1927,10 +2509,461 @@ function Thumb({ url }: { url?: string }) {
 
     #[test]
     fn inset_stripe() {
-        let css = ".card {\n  box-shadow: inset 4px 0 0 #6366f1;\n}\n";
-        let f = scan_inset_stripe_css(css, "a.css", 0);
+        let scan = |css: &str| scan_inset_stripe_css(css, "a.css", 0, &FileSheet::new(css, css, ".css"));
+        let f = scan(".card {\n  box-shadow: inset 4px 0 0 #6366f1;\n  border-radius: 8px;\n}\n");
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].snippet, ".card — inset box-shadow 4px stripe (left)");
         assert_eq!(f[0].line, 1.0);
+        // The same stripe on a square box is the old convention: silent.
+        assert!(scan(".q {\n  box-shadow: inset 4px 0 0 #6366f1;\n}\n").is_empty());
+        // A top band passes the same gate (r6-t2-side-tab-bands).
+        assert!(scan(".t { box-shadow: inset 0 4px 0 #6366f1; }").is_empty());
+        assert_eq!(
+            scan(".t { box-shadow: inset 0 4px 0 #6366f1; border-radius: 0 0 8px 8px; }").len(),
+            1
+        );
+    }
+
+    /// A stylesheet border accent is rounded when a radius declaration styles
+    /// its own element, wherever the rule sits: blank lines change nothing,
+    /// and a mixin that might carry a radius is not one.
+    #[test]
+    fn border_accent_radius_follows_the_element_not_the_line_distance() {
+        let at = |src: &str, path: &str| -> usize {
+            detect_text(src, path, &TextOptions::default())
+                .into_iter()
+                .filter(|f| f.antipattern == "border-accent-on-rounded")
+                .count()
+        };
+        let accents = |src: &str| at(src, "/x/a.css");
+        let gap = "\n".repeat(6);
+        let accent = ".card { border-bottom: 3px solid #d0342c; }";
+        let radius = ".card { border-radius: 12px; }";
+        assert_eq!(accents(&format!("{accent}\n{radius}\n")), 1);
+        assert_eq!(accents(&format!("{accent}{gap}{radius}\n")), 1);
+        assert_eq!(
+            accents(&format!(
+                ".card {{\n  border-bottom: 3px solid #d0342c;\n{}  border-radius: 12px;\n}}\n",
+                "  color: red;\n".repeat(5)
+            )),
+            1
+        );
+        assert_eq!(
+            accents(&format!(
+                "{radius}{gap}.card.is-active {{ border-bottom: 3px solid #d0342c; }}\n"
+            )),
+            1
+        );
+        let tabs = ".tabs { border-bottom: 3px solid #d0342c; }";
+        let zoom = ".zoom { border-radius: 12px; }";
+        assert_eq!(accents(&format!("{tabs}{gap}{zoom}\n")), 0);
+        assert_eq!(accents(&format!("{tabs} {zoom}\n")), 0);
+        assert_eq!(
+            accents(&format!(
+                "{tabs}\n@media (min-width: 1px) {{\n  .tabs {{ border-radius: 12px; }}\n}}\n"
+            )),
+            1
+        );
+        // A mixin that might carry a radius, or one that is not a radius,
+        // never asserts one.
+        let bar = "border-bottom: 3px solid #d0342c;";
+        let include = format!(".card {{ @include border-radius(8px); {bar} }}\n");
+        assert_eq!(at(&include, "/x/a.scss"), 0);
+        assert_eq!(at(&format!(".card\n  +border-radius(8px)\n  {bar}\n"), "/x/a.sass"), 0);
+        assert_eq!(accents(&format!(".card {{ @apply rounded-lg; {bar} }}\n")), 0);
+        assert_eq!(accents(&format!(".btn {{ --btn-border-radius: 6px; {bar} }}\n")), 0);
+        assert_eq!(at(&format!(".b {{ $card-radius: 8px; }} .b {{ {bar} }}\n"), "/x/a.scss"), 0);
+        assert_eq!(at(&format!(".b {{ @card-radius: 8px; {bar} }}\n"), "/x/a.less"), 0);
+        assert_eq!(accents(&format!(".card {{ {bar} border-top-left-radius: 8px; }}\n")), 1);
+        let tab = format!(".tab-#{{$n}} {{ {bar} }}{gap}.tab-#{{$n}} {{ border-radius: 8px; }}\n");
+        assert_eq!(at(&tab, "/x/a.scss"), 0);
+        let styled = |body: &str| format!("const A = styled.div`\n  {body}\n`;\n");
+        let mixed = styled(&format!("${{mixin}};\n  {bar}\n  border-radius: 12px;"));
+        assert_eq!(at(&mixed, "/x/a.tsx"), 1);
+        // A radius on a compound that adds to the accent's host does not
+        // round it, the way side-tab reads; the reverse does (above). A
+        // pseudo-element rule holding the accent reads its own block.
+        let specific = format!("{accent}{gap}.card.is-active {{ border-radius: 8px; }}\n");
+        assert_eq!(accents(&specific), 0);
+        let tab = ".tab::after { border-top: 4px solid #d0342c; border-radius: 4px 4px 0 0; }";
+        assert_eq!(accents(&format!("{tab}\n")), 1);
+        assert_eq!(accents(&format!("{accent}{gap}.card::after {{ border-radius: 8px; }}\n")), 0);
+        let split = format!(
+            ".tab::after {{ border-top: 4px solid #d0342c; }}{gap}.tab::after {{ border-radius: 8px; }}\n"
+        );
+        assert_eq!(accents(&split), 1);
+        // A component file's `<style>` block reads the same way.
+        let vue = |rules: &str| {
+            format!("<template><div class=\"tabs\" /></template>\n<style>\n{rules}\n</style>\n")
+        };
+        assert_eq!(at(&vue(&format!("{tabs} {zoom}")), "/x/a.vue"), 0);
+        assert_eq!(at(&vue(&format!("{tabs} .tabs {{ border-radius: 12px; }}")), "/x/a.vue"), 1);
+        // Indented Sass, in a file or a `lang="sass"` block, reads the
+        // accent's own scope, however far the radius.
+        let far = format!(".card\n  {bar}\n{}  border-radius: 12px\n", "  color: red\n".repeat(5));
+        assert_eq!(at(&far, "/x/a.sass"), 1);
+        let sass_vue = |rules: &str| {
+            format!("<template><div /></template>\n<style lang=\"sass\">\n{rules}</style>\n")
+        };
+        assert_eq!(at(&sass_vue(&far), "/x/a.vue"), 1);
+        let cross = format!(".x\n  border-radius: 12px\n\n\n\n\n\n.card\n  {bar}\n");
+        assert_eq!(at(&sass_vue(&cross), "/x/a.vue"), 0);
+        // A syntax with no braces is not read as one scope.
+        let stylus = format!(
+            "<style lang=\"stylus\">\n.card\n  border-bottom: 3px solid red\n{gap}.zoom\n  border-radius: 12px\n</style>\n"
+        );
+        assert_eq!(at(&stylus, "/x/a.vue"), 0);
+        // Known limit: indented Stylus has no reader of its own, so even a
+        // radius in the accent's own rule is not seen there.
+        let own = "<style lang=\"stylus\">\n.card\n  border-bottom: 3px solid red\n  border-radius: 12px\n</style>\n";
+        assert_eq!(at(own, "/x/a.vue"), 0);
+    }
+
+    /// A stripe down one side of a status row or cell reports in a sheet, a
+    /// component's `<style>` block and a CSS-in-JS template, with a token
+    /// colour read from the project's other sheets.
+    #[test]
+    fn status_row_stripe_is_a_side_tab_in_every_text_source() {
+        let side_tabs = |src: &str, path: &str, tokens: Option<&CustomProps>| -> Vec<(f64, String)> {
+            let options = TextOptions { tokens, ..TextOptions::default() };
+            detect_text(src, path, &options)
+                .into_iter()
+                .filter(|f| f.antipattern == "side-tab")
+                .map(|f| (f.line, f.snippet))
+                .collect()
+        };
+        let rule = "tr.is-broken > td:first-child { box-shadow: inset 3px 0 0 var(--pr-mark-danger); }";
+        let svelte = format!("<table><tr class=\"is-broken\"><td>a</td></tr></table>\n\n<style>\n  .x {{ color: red; }}\n  {rule}\n</style>\n");
+        let mut tokens = CustomProps::new();
+        tokens.set("--pr-mark-danger", "oklch(63% .23 27)".to_string());
+        let found = side_tabs(&svelte, "/x/AppsTable.svelte", Some(&tokens));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 5.0);
+        assert!(found[0].1.starts_with("tr.is-broken > td:first-child"), "{found:?}");
+        // The token name says the colour even with no sheet in reach; a
+        // neutral token says it is not one.
+        assert_eq!(side_tabs(&svelte, "/x/AppsTable.svelte", None).len(), 1);
+        let mut neutral = CustomProps::new();
+        neutral.set("--pr-mark-danger", "#e5e7eb".to_string());
+        assert!(side_tabs(&svelte, "/x/AppsTable.svelte", Some(&neutral)).is_empty());
+        assert_eq!(side_tabs(".cell {\n  box-shadow: inset 3px 0 0 red;\n}\n", "/x/a.css", None).len(), 1);
+        let styled = "const Row = styled.tr`\n  &.is-new td:first-child { border-left: 3px solid #16a34a; }\n`;\n";
+        assert_eq!(side_tabs(styled, "/x/a.tsx", None).len(), 1);
+        // A rounded row card reports once, from the card scan.
+        let card = ".row-card.is-x { box-shadow: inset 4px 0 0 #d0342c; border-radius: 8px; }\n";
+        assert_eq!(side_tabs(card, "/x/a.css", None).len(), 1);
+        // Another stripe, or a card's, on the same line is not that stripe.
+        let compact = "td.is-x { box-shadow: inset 3px 0 0 red; } td.is-y { box-shadow: inset 3px 0 0 blue; }\n";
+        assert_eq!(side_tabs(compact, "/x/a.css", None).len(), 2);
+        let beside_card = ".card { border-left: 4px solid #6366f1; border-radius: 12px; } td.is-x { box-shadow: inset 3px 0 0 red; }\n";
+        assert_eq!(side_tabs(beside_card, "/x/a.css", None).len(), 2);
+        let rounded_elsewhere = ".row-card.is-x { box-shadow: inset 4px 0 0 #d0342c; }\n.row-card { border-radius: 8px; }\n";
+        assert_eq!(side_tabs(rounded_elsewhere, "/x/a.css", None).len(), 1);
+        let compact_rounded = ".row-card.is-x{border-left:3px solid #d0342c}.row-card{border-radius:8px}\n";
+        assert_eq!(side_tabs(compact_rounded, "/x/a.css", None).len(), 1);
+        let card_then_cell = ".card{border-left:3px solid red;border-radius:12px} td.is-error{border-left:3px solid blue}\n";
+        assert_eq!(side_tabs(card_then_cell, "/x/a.css", None).len(), 2);
+        // A line comment in a preprocessor sheet is not a rule.
+        for path in ["/x/a.scss", "/x/a.less"] {
+            assert!(side_tabs("// td.is-error { box-shadow: inset 3px 0 0 red; }\n", path, None).is_empty(), "{path}");
+            assert_eq!(side_tabs("td.is-error { box-shadow: inset 3px 0 0 red; } // flagged\n", path, None).len(), 1, "{path}");
+        }
+        // Selection and hover stripes on a row stay silent.
+        assert!(side_tabs("tr.is-selected td { box-shadow: inset 3px 0 0 #2563eb; }\ntr:hover td { box-shadow: inset 3px 0 0 #2563eb; }\n", "/x/a.css", None).is_empty());
+    }
+
+    /// Every text-engine producer of `side-tab` answers a square box and a
+    /// rounded card the same way the static and browser engines do.
+    #[test]
+    fn side_accent_needs_a_rounded_card_in_every_text_producer() {
+        let side_tabs = |src: &str, path: &str| -> Vec<String> {
+            detect_text(src, path, &TextOptions::default())
+                .into_iter()
+                .filter(|f| f.antipattern == "side-tab")
+                .map(|f| f.snippet)
+                .collect()
+        };
+        let square_css = ".a { border-left: 4px solid #6366f1; }\n\
+.b { border-left-width: 5px; border-left-color: #6366f1; }\n\
+.c { border-inline-start: 6px solid #6366f1; }\n\
+.d { position: relative; }\n.d::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 7px; background: #6366f1; }\n\
+.e { box-shadow: inset 8px 0 0 #6366f1; }\n";
+        assert_eq!(side_tabs(square_css, "/x/square.css"), Vec::<String>::new());
+        let rounded_css = square_css
+            .replace(".a { ", ".a { border-radius: 12px; ")
+            .replace(".b { ", ".b { border-radius: 12px; ")
+            .replace(".c { ", ".c { border-radius: 12px; ")
+            .replace(".d { ", ".d { border-radius: 12px; ")
+            .replace(".e { ", ".e { border-radius: 12px; ");
+        assert_eq!(
+            side_tabs(&rounded_css, "/x/rounded.css").len(),
+            5,
+            "{:?}",
+            side_tabs(&rounded_css, "/x/rounded.css")
+        );
+
+        let square_tsx = "export const A = () => <div className=\"border-l-4 border-indigo-500 bg-white p-4\" />;\n\
+export const B = () => <div style={{ borderLeft: '4px solid #6366f1', padding: 16 }} />;\n";
+        assert_eq!(side_tabs(square_tsx, "/x/square.tsx"), Vec::<String>::new());
+        let rounded_tsx = "export const A = () => <div className=\"border-l-4 border-indigo-500 rounded-r-lg bg-white p-4\" />;\n\
+export const B = () => <div style={{ borderLeft: '4px solid #6366f1', borderRadius: 12 }} />;\n";
+        assert_eq!(
+            side_tabs(rounded_tsx, "/x/rounded.tsx"),
+            vec![
+                "border-l-4".to_string(),
+                "borderLeft: '4px solid".to_string()
+            ]
+        );
+    }
+
+    /// A nested bar or accent reads the corners of the rule it names with
+    /// `&`, in a stylesheet and in a CSS-in-JS template.
+    #[test]
+    fn nested_side_accents_read_the_enclosing_rule() {
+        let side_tabs = |src: &str, path: &str| -> Vec<String> {
+            let mut out: Vec<String> = detect_text(src, path, &TextOptions::default())
+                .into_iter()
+                .filter(|f| f.antipattern == "side-tab")
+                .map(|f| f.snippet)
+                .collect();
+            out.sort();
+            out
+        };
+        // The square host and the child square themselves off: a box no radius
+        // rule names reads the whole file, which rounds `.card`.
+        let scss = ".sq {\n  position: relative;\n  border-radius: 0;\n  &::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: #6366f1; }\n}\n\
+.card {\n  position: relative;\n  border-radius: 12px;\n  &::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: #6366f1; }\n  &.is-accent { box-shadow: inset 6px 0 0 #6366f1; }\n  &--accent { border-left: 7px solid #6366f1; }\n  & .child { border-radius: 0; border-left: 8px solid #6366f1; }\n}\n";
+        assert_eq!(
+            side_tabs(scss, "/x/nested.scss"),
+            vec![
+                "&.is-accent — inset box-shadow 6px stripe (left)".to_string(),
+                "&::before — absolute 5px pseudo-element stripe (left: 0)".to_string(),
+                "border-left: 7px solid #6366f1".to_string(),
+            ]
+        );
+        let tsx = "import styled from 'styled-components';\n\
+export const Square = styled.div`\n  position: relative;\n  border-radius: 0;\n  &::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: #6366f1; }\n  &.active { border-left: 9px solid #6366f1; }\n`;\n\
+export const Card = styled.div`\n  position: relative;\n  border-radius: 12px;\n  &::after { content: \"\"; position: absolute; right: 0; top: 0; bottom: 0; width: 5px; background: #6366f1; }\n  &.active { border-left: 6px solid #6366f1; }\n`;\n";
+        assert_eq!(
+            side_tabs(tsx, "/x/nested.tsx"),
+            vec![
+                "&::after — absolute 5px pseudo-element stripe (right: 0)".to_string(),
+                "border-left: 6px solid #6366f1".to_string(),
+            ]
+        );
+    }
+
+    /// A markup accent in a file whose style blocks or CSS-in-JS rules
+    /// declare a radius reads them for the classes its tag carries; a file
+    /// with no radius in its style text leaves the tag as read.
+    #[test]
+    fn markup_accents_read_the_file_style_text() {
+        let side_tabs = |src: &str, path: &str| -> Vec<String> {
+            let mut out: Vec<String> = detect_text(src, path, &TextOptions::default())
+                .into_iter()
+                .filter(|f| f.antipattern == "side-tab")
+                .map(|f| f.snippet)
+                .collect();
+            out.sort();
+            out
+        };
+        let tag = "<div class=\"card border-l-4 border-teal-700 p-4\">x</div>";
+        let vue = |css: &str| format!("<template>\n  {tag}\n</template>\n<style scoped>\n{css}\n</style>\n");
+        let flag = vec!["border-l-4".to_string()];
+        let none = Vec::<String>::new();
+        // The class the tag carries is rounded, in a compound or descendant
+        // rule, or behind a value the reader cannot resolve.
+        assert_eq!(side_tabs(&vue(".card { border-radius: 12px; }"), "/x/a.vue"), flag);
+        assert_eq!(side_tabs(&vue(".list .card { border-radius: 12px; }"), "/x/a.vue"), flag);
+        assert_eq!(side_tabs(&vue(".card { border-radius: var(--r); }"), "/x/a.vue"), flag);
+        assert_eq!(side_tabs(&vue(".card { @apply rounded-lg; }"), "/x/a.vue"), flag);
+        // A radius no rule for this tag declares, but unknown: fail safe.
+        assert_eq!(side_tabs(&vue(".other { border-radius: var(--r); }"), "/x/a.vue"), flag);
+        // Known square: the tag's own class squares it, or every radius is
+        // literal and names another class, a pseudo-element or another type.
+        assert_eq!(side_tabs(&vue(".card { border-radius: 0; }"), "/x/a.vue"), none);
+        assert_eq!(side_tabs(&vue(".other { border-radius: 12px; }\n.card::before { border-radius: 12px; }\nspan { border-radius: 12px; }"), "/x/a.vue"), none);
+        let svelte = format!("{tag}\n<style>\n.card {{ border-radius: 12px; }}\n</style>\n");
+        assert_eq!(side_tabs(&svelte, "/x/a.svelte"), flag);
+        // No radius in the style text: the tag's own reading, as before.
+        assert_eq!(side_tabs(&vue(".card { padding: 8px; }"), "/x/a.vue"), none);
+        assert_eq!(side_tabs(&format!("export const A = () => {tag};\n").replace("class=", "className="), "/x/a.tsx"), none);
+        // Radius utilities on the tag still round it.
+        assert_eq!(side_tabs(&vue(".card { border-radius: 0; }").replace("p-4", "rounded-lg p-4"), "/x/a.vue"), flag);
+        // CSS-in-JS: a global rule for the class, and a styled component's own
+        // template, which styles only that component.
+        let tsx = "import styled, { createGlobalStyle } from 'styled-components';\n\
+const Global = createGlobalStyle`\n  .card { border-radius: 12px; }\n`;\n\
+export const A = () => <div className=\"card border-l-4 p-4\">x</div>;\n";
+        assert_eq!(side_tabs(tsx, "/x/global.tsx"), flag);
+        let jsx = "export const A = () => (\n  <>\n    <div className=\"card border-l-4 p-4\">x</div>\n    <style jsx>{`\n      .card { border-radius: 12px; }\n    `}</style>\n  </>\n);\n";
+        assert_eq!(side_tabs(jsx, "/x/styled-jsx.jsx"), flag);
+        assert_eq!(side_tabs(&jsx.replace("12px", "0"), "/x/styled-jsx.jsx"), none);
+        let styled = "import styled from 'styled-components';\n\
+const Card = styled.div`\n  border-radius: 12px;\n`;\n\
+export const A = () => <Card className=\"border-l-4 p-4\">x</Card>;\n\
+export const B = () => <div className=\"border-r-4 p-4\">x</div>;\n";
+        assert_eq!(side_tabs(styled, "/x/styled.tsx"), flag);
+    }
+
+    /// A markup accent in a file that imports a stylesheet reports unless its
+    /// own tag squares it off: the import could round any class it carries.
+    #[test]
+    fn markup_accents_keep_reporting_beside_an_imported_stylesheet() {
+        let side_tabs = |src: &str, path: &str| -> Vec<String> {
+            let mut out: Vec<String> = detect_text(src, path, &TextOptions::default())
+                .into_iter()
+                .filter(|f| f.antipattern == "side-tab")
+                .map(|f| f.snippet)
+                .collect();
+            out.sort();
+            out
+        };
+        let flag = vec!["border-l-4".to_string()];
+        let none = Vec::<String>::new();
+        let tag = "<div className=\"card border-l-4 border-teal-700 p-4\">x</div>";
+        for import in [
+            "import './card.css';",
+            "import styles from './card.module.css';",
+            "import * as s from \"./card.scss\";",
+            "require('./card.scss');",
+            "import('./card.less');",
+        ] {
+            let src = format!("{import}\nexport const A = () => {tag};\n");
+            assert_eq!(side_tabs(&src, "/x/a.jsx"), flag, "{import}");
+        }
+        // Without an import, or with a script import, the tag reads as before.
+        assert_eq!(side_tabs(&format!("export const A = () => {tag};\n"), "/x/a.jsx"), none);
+        assert_eq!(side_tabs(&format!("import {{ cn }} from './utils';\nexport const A = () => {tag};\n"), "/x/a.jsx"), none);
+        // A tag that squares itself off.
+        let square = "import './card.css';\n\
+export const A = () => <div className=\"card rounded-none border-l-4 p-4\">x</div>;\n\
+export const B = () => <div className=\"card border-l-4 p-4\" style={{ borderRadius: 0 }}>x</div>;\n\
+export const C = () => <Box className=\"card\" sx={{ borderRadius: 0, borderLeft: '5px solid #6366f1' }}>x</Box>;\n";
+        assert_eq!(side_tabs(square, "/x/b.jsx"), none);
+        // A radius on one corner away from the stripe leaves the other open.
+        let one_corner = "import './card.css';\nexport const A = () => <div className=\"card border-l-4 p-4\" style={{ borderTopRightRadius: 0 }}>x</div>;\n";
+        assert_eq!(side_tabs(one_corner, "/x/c.jsx"), flag);
+        // Component files: an `@import` in the style block, and a `src` block.
+        let vue = |style: &str| format!("<template>\n  <div class=\"card border-l-4 p-4\" />\n</template>\n{style}\n");
+        assert_eq!(side_tabs(&vue("<style scoped>\n@import './card.css';\n</style>"), "/x/a.vue"), flag);
+        assert_eq!(side_tabs(&vue("<style scoped src=\"./card.css\"></style>"), "/x/a.vue"), flag);
+        // A `sass:` module brings no CSS.
+        assert_eq!(side_tabs(&vue("<style lang=\"scss\" scoped>\n@use 'sass:math';\n</style>"), "/x/a.vue"), none);
+    }
+
+    /// A border accent reads the stylesheet the way the pseudo-element and
+    /// inset scans do: another rule for the same element can round the card,
+    /// and a box no radius rule names is known square only when nothing in
+    /// the file can round it.
+    #[test]
+    fn side_accents_read_the_whole_stylesheet() {
+        let side_tabs = |src: &str, path: &str| -> Vec<String> {
+            let mut out: Vec<String> = detect_text(src, path, &TextOptions::default())
+                .into_iter()
+                .filter(|f| f.antipattern == "side-tab")
+                .map(|f| f.snippet)
+                .collect();
+            out.sort();
+            out
+        };
+        // Same selector, compound, pseudo-class, grouped, and a second SCSS
+        // block: the radius sits in another rule for the same element.
+        let css = ".alert { border-radius: 8px; }\n.alert { border-left: 3px solid #6366f1; }\n\
+.card { border-radius: 12px; }\n.card.is-active { border-left: 4px solid #6366f1; }\n.card:hover { border-right: 5px solid #6366f1; }\n\
+.panel,\n.widget { border-radius: 10px; }\n.widget { border-right: 6px solid #6366f1; }\n";
+        assert_eq!(
+            side_tabs(css, "/x/flat.css"),
+            vec![
+                "border-left: 3px solid #6366f1".to_string(),
+                "border-left: 4px solid #6366f1".to_string(),
+                "border-right: 5px solid #6366f1".to_string(),
+                "border-right: 6px solid #6366f1".to_string(),
+            ]
+        );
+        let scss = ".card {\n  border-radius: 12px;\n}\n.card {\n  &.is-active { border-left: 4px solid $primary; }\n}\n";
+        assert_eq!(side_tabs(scss, "/x/flat.scss"), vec!["border-left: 4px solid $primary".to_string()]);
+        let vue = "<template><div class=\"card\" /></template>\n<style scoped>\n.card { border-radius: 12px; }\n.card.active { border-left: 4px solid #6366f1; }\n</style>\n";
+        assert_eq!(side_tabs(vue, "/x/flat.vue"), vec!["border-left: 4px solid #6366f1".to_string()]);
+
+        // A radius the reader cannot resolve, and a radius on another class
+        // the element may carry: both border and pseudo-element accents keep
+        // their findings.
+        let unknown = ".list-item { border-radius: var(--radius); }\n.list-item.active { border-left: 4px solid #6366f1; }\n\
+.card { border-radius: 12px; }\n.card-accent { border-left: 5px solid #6366f1; }\n\
+.note-accent::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: #6366f1; }\n";
+        assert_eq!(
+            side_tabs(unknown, "/x/unknown.css"),
+            vec![
+                ".note-accent::before — absolute 6px pseudo-element stripe (left: 0)".to_string(),
+                "border-left: 4px solid #6366f1".to_string(),
+                "border-left: 5px solid #6366f1".to_string(),
+            ]
+        );
+        // Indented Sass has no index; the whole file still answers.
+        let sass = ".card\n  border-radius: 12px\n.card.is-active\n  border-left: 4px solid #6366f1\n";
+        assert_eq!(side_tabs(sass, "/x/flat.sass"), vec!["border-left: 4px solid #6366f1".to_string()]);
+        // Mixins, `@apply` and interpolations could bring a radius in unseen.
+        for source in [".x { @include card; }\n.a { border-left: 4px solid #6366f1; }\n", ".x { @apply rounded-lg; }\n.a { border-left: 4px solid #6366f1; }\n"] {
+            assert_eq!(side_tabs(source, "/x/mixin.scss"), vec!["border-left: 4px solid #6366f1".to_string()], "{source}");
+        }
+        let tsx = "import styled from 'styled-components';\n\
+export const Card = styled.div`\n  border-radius: 12px;\n`;\n\
+export const Accent = styled(Card)`\n  border-left: 4px solid #6366f1;\n`;\n";
+        assert_eq!(side_tabs(tsx, "/x/extend.tsx"), vec!["border-left: 4px solid #6366f1".to_string()]);
+
+        // Known square: no radius anywhere, literal square radii only, or the
+        // card's own literal radius under the threshold.
+        let square = ".callout { border-left: 4px solid #6366f1; }\n\
+.zero { border-left: 5px solid #6366f1; border-radius: 0; }\n\
+.tiny { border-right: 6px solid #6366f1; border-radius: 2px; }\n\
+.stripe-side { border-left: 7px solid #6366f1; border-radius: 12px 0 0 12px; }\n\
+.bar { position: relative; }\n.bar::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 8px; background: #6366f1; }\n\
+.shadow { box-shadow: inset 9px 0 0 #6366f1; }\n";
+        assert_eq!(side_tabs(square, "/x/square.css"), Vec::<String>::new());
+        let square_sass = ".callout\n  padding: 8px\n  border-left: 4px solid #6366f1\n.zero\n  border-radius: 0\n  &.on\n    border-left: 5px solid #6366f1\n";
+        assert_eq!(side_tabs(square_sass, "/x/square.sass"), Vec::<String>::new());
+        let square_tsx = "import styled from 'styled-components';\n\
+export const A = styled.div`\n  padding: 16px;\n  border-left: 6px solid #6366f1;\n`;\n\
+export const B = styled.div`\n  position: relative;\n  border-radius: 0;\n  &::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 7px; background: #6366f1; }\n`;\n";
+        assert_eq!(side_tabs(square_tsx, "/x/square.tsx"), Vec::<String>::new());
+    }
+
+    /// The shapes whose radius the text engine cannot fully read report as
+    /// they did before the rounded-card gate, and a literal square host in
+    /// each shape stays silent.
+    #[test]
+    fn side_accents_fail_safe_to_reporting() {
+        let side_tabs = |src: &str, path: &str| -> Vec<String> {
+            let mut out: Vec<String> = detect_text(src, path, &TextOptions::default())
+                .into_iter()
+                .filter(|f| f.antipattern == "side-tab")
+                .map(|f| f.snippet)
+                .collect();
+            out.sort();
+            out
+        };
+        let tsx = "import styled from 'styled-components';\n\
+export const Card = styled.div`\n  position: relative;\n  border-radius: ${({ theme }) => theme.radii.md};\n  &::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: #6366f1; }\n`;\n\
+export const Square = styled.div`\n  position: relative;\n  border-radius: 0;\n  &::before { content: \"\"; position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: #6366f1; }\n`;\n";
+        assert_eq!(
+            side_tabs(tsx, "/x/card.tsx"),
+            vec!["&::before — absolute 4px pseudo-element stripe (left: 0)".to_string()]
+        );
+        let scss = ".card {\n  border-radius: 12px;\n  @media (min-width: 600px) {\n    border-left: 4px solid #6366f1;\n  }\n  @include bp(md) {\n    border-left: 5px solid #6366f1;\n  }\n}\n\
+.sq {\n  border-radius: 0;\n  @media (min-width: 600px) {\n    border-left: 6px solid #6366f1;\n  }\n  @include bp(md) {\n    border-left: 7px solid #6366f1;\n  }\n}\n";
+        assert_eq!(
+            side_tabs(scss, "/x/card.scss"),
+            vec![
+                "border-left: 4px solid #6366f1".to_string(),
+                "border-left: 5px solid #6366f1".to_string(),
+            ]
+        );
+        let sass = ".card\n  border-radius: 12px\n  &.on\n    border-left: 4px solid #6366f1\n\
+.sq\n  border-radius: 0\n  &.on\n    border-left: 5px solid #6366f1\n";
+        assert_eq!(
+            side_tabs(sass, "/x/card.sass"),
+            vec!["border-left: 4px solid #6366f1".to_string()]
+        );
     }
 }

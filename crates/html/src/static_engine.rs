@@ -78,6 +78,7 @@ impl HtmlEngine for StaticHtmlEngine {
             text_content_analyzers: Some(&analyzers),
             profile: profile_sink.as_ref().map(|s| s as &dyn ProfileSink),
             warn: Some(&warn),
+            ignored_linked_stylesheet: options.ignored_linked_stylesheet.as_deref(),
             static_rule_pack: self.static_rule_pack,
             rule_pack: options.rule_pack,
         };
@@ -148,6 +149,10 @@ impl DesignSystemHook for DetectDesignSystemHook<'_> {
 
     fn merge(&self, static_findings: Vec<Finding>, source_findings: Vec<Finding>) -> Vec<Finding> {
         merge_design_system_findings(vec![static_findings, source_findings])
+    }
+
+    fn drop_switched_off(&self, findings: &mut Vec<Finding>) {
+        impeccable_detect::design_system::drop_declared_purple_findings(findings, Some(self.design_system));
     }
 }
 
