@@ -11,6 +11,7 @@
 //! `on` repairs them to the new form and `off` prunes either.
 
 use impeccable_core::js;
+use impeccable_context::hook_wiring::{HOOK_MANIFEST_TARGETS, claude_manifest_for_command, manifest_is_wired};
 use serde_json::{Map, Value};
 
 use crate::hook_lib::*;
@@ -25,10 +26,6 @@ const ACTIONS: &[&str] = &[
     "ignore-value",
     "reset",
 ];
-const TIMEOUT_SECONDS: i64 = 5;
-const STATUS_MESSAGE: &str = "Checking UI changes";
-const STOP_TIMEOUT_SECONDS: i64 = 30;
-const STOP_STATUS_MESSAGE: &str = "Design deep pass";
 const DETECTOR_CONFIG_KEYS: &[&str] = &[
     "ignoreRules",
     "ignoreFiles",
@@ -37,242 +34,31 @@ const DETECTOR_CONFIG_KEYS: &[&str] = &[
     "advisoryRules",
 ];
 
-fn obj(pairs: Vec<(&str, Value)>) -> Value {
-    let mut m = Map::new();
-    for (k, v) in pairs {
-        m.insert(k.to_string(), v);
-    }
-    Value::Object(m)
-}
-
-fn command_hook(command: &str, timeout: i64, status: &str) -> Value {
-    obj(vec![
-        ("type", Value::from("command")),
-        ("command", Value::from(command)),
-        ("timeout", Value::from(timeout)),
-        ("statusMessage", Value::from(status)),
-    ])
-}
-
-/// A command hook with the `commandWindows` sibling Codex 0.146.0+ selects
-/// on Windows (`command_windows.unwrap_or(command)`), pointing at the
-/// launcher's `.cmd` shim so the same `.codex/hooks.json` runs on every OS.
-fn command_hook_with_windows(command: &str, windows: &str, timeout: i64, status: &str) -> Value {
-    obj(vec![
-        ("type", Value::from("command")),
-        ("command", Value::from(command)),
-        ("commandWindows", Value::from(windows)),
-        ("timeout", Value::from(timeout)),
-        ("statusMessage", Value::from(status)),
-    ])
-}
-
-/// JS: stopManifestEntry(command)
-fn stop_manifest_entry(command: &str) -> Value {
-    obj(vec![(
-        "hooks",
-        Value::Array(vec![command_hook(
-            command,
-            STOP_TIMEOUT_SECONDS,
-            STOP_STATUS_MESSAGE,
-        )]),
-    )])
-}
-
-fn stop_manifest_entry_with_windows(command: &str, windows: &str) -> Value {
-    obj(vec![(
-        "hooks",
-        Value::Array(vec![command_hook_with_windows(
-            command,
-            windows,
-            STOP_TIMEOUT_SECONDS,
-            STOP_STATUS_MESSAGE,
-        )]),
-    )])
-}
-
-/// The launcher paths the manifests invoke, per harness. Project-relative
-/// (or `${CLAUDE_PROJECT_DIR}` / repo-root anchored) so a committed manifest
-/// resolves on every teammate's checkout.
-const CLAUDE_HOOK_COMMAND: &str = "\"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/impeccable\" hook";
-const AGENTS_HOOK_COMMAND: &str = "\".agents/skills/impeccable/scripts/impeccable\" hook";
-const CURSOR_HOOK_COMMAND: &str = "\".cursor/skills/impeccable/scripts/impeccable\" hook";
-const GITHUB_HOOK_COMMAND: &str = "\"$(git rev-parse --show-toplevel)/.github/skills/impeccable/scripts/impeccable\" hook";
-
-struct ManifestTarget {
-    provider: &'static str,
-    skill_rel: &'static str,
-    dest_rel: &'static str,
-    shared_dest_rel: Option<&'static str>,
-    manifest: fn() -> Value,
-    /// The manifest is the user's whole settings file (model, auth, MCP), so
-    /// an unreadable one is skipped instead of backed up and replaced.
-    user_settings: bool,
-}
-
-fn claude_manifest_for_command(cmd: &str) -> Value {
-    obj(vec![
-        (
-            "description",
-            // JS: Claude Code folded multi-edit behavior into Edit; the manifest
-            // tracks the current Edit and Write tools (upstream 7d5c60d2).
-            Value::from("Impeccable design detector: immediate-tier checks after Edit/Write on UI files, full-rule deep pass on Stop."),
-        ),
-        (
-            "hooks",
-            obj(vec![
-                (
-                    "PostToolUse",
-                    Value::Array(vec![obj(vec![
-                        ("matcher", Value::from("Edit|Write")),
-                        ("hooks", Value::Array(vec![command_hook(cmd, TIMEOUT_SECONDS, STATUS_MESSAGE)])),
-                    ])]),
-                ),
-                ("Stop", Value::Array(vec![stop_manifest_entry(cmd)])),
-            ]),
-        ),
-    ])
-}
-
 /// The guarded absolute-launcher command a user-scope install writes into
 /// `~/.claude/settings.json` (the `update --user` form): POSIX single quotes,
-/// double quotes on Windows.
+/// the Git Bash form on Windows.
 fn user_claude_hook_command(skill_root: &str, win32: bool) -> String {
     let launcher = jsp::join(&[skill_root, "scripts", "impeccable"]);
-    let q = if win32 {
-        serde_json::to_string(&launcher).unwrap_or_default()
-    } else {
-        format!("'{}'", launcher.replace('\'', "'\\''"))
-    };
+    if win32 {
+        return impeccable_context::hook_markers::git_bash_launcher_hook_command(&launcher, "hook");
+    }
+    let q = format!("'{}'", launcher.replace('\'', "'\\''"));
     format!("[ ! -f {q} ] || {q} hook")
 }
 
-fn claude_manifest() -> Value {
-    claude_manifest_for_command(CLAUDE_HOOK_COMMAND)
+/// The command a user-scope `hooks on` writes into Antigravity's global
+/// `~/.gemini/config/hooks.json`: the install's form for `.agent`, the
+/// guarded absolute launcher on POSIX and the `cmd /c if exist` shim on
+/// Windows, where Antigravity runs commands through `cmd /c`.
+fn user_antigravity_hook_command(skill_root: &str, win32: bool) -> String {
+    let launcher = jsp::join(&[skill_root, "scripts", "impeccable"]);
+    if win32 {
+        impeccable_context::hook_markers::windows_launcher_hook_command(&launcher, "hook")
+    } else {
+        let q = format!("'{}'", launcher.replace('\'', "'\\''"));
+        format!("[ ! -f {q} ] || {q} hook")
+    }
 }
-
-fn agents_manifest() -> Value {
-    let cmd = AGENTS_HOOK_COMMAND;
-    let win = &impeccable_context::hook_markers::windows_launcher_hook_command(".agents/skills/impeccable/scripts/impeccable", "hook");
-    obj(vec![(
-        "hooks",
-        obj(vec![
-            (
-                "PostToolUse",
-                Value::Array(vec![obj(vec![
-                    ("matcher", Value::from("Edit|Write|apply_patch")),
-                    (
-                        "hooks",
-                        Value::Array(vec![command_hook_with_windows(cmd, win, TIMEOUT_SECONDS, STATUS_MESSAGE)]),
-                    ),
-                ])]),
-            ),
-            ("Stop", Value::Array(vec![stop_manifest_entry_with_windows(cmd, win)])),
-        ]),
-    )])
-}
-
-/// Cursor runs the post-edit design hook like the other harnesses (the
-/// before-edit gate is retired). `merge_hook_manifests` strips Impeccable
-/// entries from every event, so `on` also drops a leftover `preToolUse`
-/// gate entry while writing this one.
-fn cursor_manifest() -> Value {
-    impeccable_context::hook_markers::cursor_hook_manifest(CURSOR_HOOK_COMMAND, TIMEOUT_SECONDS)
-}
-
-fn github_manifest() -> Value {
-    obj(vec![
-        ("version", Value::from(1)),
-        (
-            "hooks",
-            obj(vec![(
-                "postToolUse",
-                Value::Array(vec![obj(vec![
-                    ("type", Value::from("command")),
-                    ("matcher", Value::from("edit|create|apply_patch")),
-                    (
-                        "bash",
-                        Value::from(GITHUB_HOOK_COMMAND),
-                    ),
-                    ("timeoutSec", Value::from(TIMEOUT_SECONDS)),
-                ])]),
-            )]),
-        ),
-    ])
-}
-
-/// Gemini runs hooks through `bash -c` (PowerShell on Windows) after
-/// substituting `$GEMINI_PROJECT_DIR` with a shell-escaped path, so the POSIX
-/// token stays bare; PowerShell reads the env var. Timeouts are milliseconds.
-/// No per-edit detector: BeforeTool carries the session id into
-/// `build-phase` shell calls, AfterAgent runs the build-completion check.
-const GEMINI_HOOK_COMMAND: &str = "$GEMINI_PROJECT_DIR/.gemini/skills/impeccable/scripts/impeccable hook";
-const GEMINI_HOOK_COMMAND_WINDOWS: &str = "& \"$env:GEMINI_PROJECT_DIR/.gemini/skills/impeccable/scripts/impeccable.cmd\" hook";
-
-fn gemini_manifest() -> Value {
-    let cmd = if cfg!(windows) { GEMINI_HOOK_COMMAND_WINDOWS } else { GEMINI_HOOK_COMMAND };
-    let hook = |name: &str, timeout: i64| obj(vec![
-        ("name", Value::from(name)),
-        ("type", Value::from("command")),
-        ("command", Value::from(cmd)),
-        ("timeout", Value::from(timeout)),
-    ]);
-    obj(vec![(
-        "hooks",
-        obj(vec![
-            ("BeforeTool", Value::Array(vec![obj(vec![
-                ("matcher", Value::from("^run_shell_command$")),
-                ("hooks", Value::Array(vec![hook("impeccable-session", 5000)])),
-            ])])),
-            ("AfterAgent", Value::Array(vec![obj(vec![
-                ("hooks", Value::Array(vec![hook("impeccable-completion", 30000)])),
-            ])])),
-        ]),
-    )])
-}
-
-const HOOK_MANIFEST_TARGETS: &[ManifestTarget] = &[
-    ManifestTarget {
-        provider: ".claude",
-        skill_rel: ".claude/skills/impeccable",
-        dest_rel: ".claude/settings.local.json",
-        shared_dest_rel: Some(".claude/settings.json"),
-        manifest: claude_manifest,
-        user_settings: false,
-    },
-    ManifestTarget {
-        provider: ".agents",
-        skill_rel: ".agents/skills/impeccable",
-        dest_rel: ".codex/hooks.json",
-        shared_dest_rel: None,
-        manifest: agents_manifest,
-        user_settings: false,
-    },
-    ManifestTarget {
-        provider: ".cursor",
-        skill_rel: ".cursor/skills/impeccable",
-        dest_rel: ".cursor/hooks.json",
-        shared_dest_rel: None,
-        manifest: cursor_manifest,
-        user_settings: false,
-    },
-    ManifestTarget {
-        provider: ".github",
-        skill_rel: ".github/skills/impeccable",
-        dest_rel: ".github/hooks/impeccable.json",
-        shared_dest_rel: None,
-        manifest: github_manifest,
-        user_settings: false,
-    },
-    ManifestTarget {
-        provider: ".gemini",
-        skill_rel: ".gemini/skills/impeccable",
-        dest_rel: ".gemini/settings.json",
-        shared_dest_rel: None,
-        manifest: gemini_manifest,
-        user_settings: true,
-    },
-];
 
 struct RawFile {
     exists: bool,
@@ -582,6 +368,45 @@ fn ignore_value_entry_key_json(entry: &Map<String, Value>) -> String {
     )
 }
 
+fn hermes_hook_is_wired(rt: &Runtime) -> bool {
+    let home = impeccable_context::hermes::hermes_global_home(&rt.env, &rt.proc_cwd, &rt.homedir());
+    impeccable_context::hermes::plugin_enabled(&home)
+}
+
+/// The Pi extension with its launcher, in this project or in Pi's agent dir.
+fn pi_hook_is_wired(rt: &Runtime, cwd: &str) -> bool {
+    use impeccable_context::pi;
+    pi::hook_ready(&jsp::join(&[cwd, ".pi", "skills"])) || pi::hook_ready(&pi::global_skills_dir(&rt.homedir()))
+}
+
+fn claude_plugin_hook_is_wired(rt: &Runtime, cwd: &str) -> bool {
+    let roots = impeccable_context::context_cli::hook_search_roots_for_dir(cwd, &rt.env);
+    let skill_dir = impeccable_context::provider::detect(&rt.env, &rt.proc_cwd).skill_dir;
+    impeccable_context::context_cli::claude_plugin_hook_active(&roots, &rt.proc_cwd, &rt.env, skill_dir.as_deref(), true)
+}
+
+fn recent_hook_cache_active(rt: &Runtime, cwd: &str) -> bool {
+    let roots = impeccable_context::context_cli::hook_search_roots_for_dir(cwd, &rt.env);
+    roots
+        .first()
+        .is_some_and(|active| impeccable_context::context_cli::hook_enabled_at(active, &rt.env))
+        && roots.iter().any(|root| {
+            impeccable_context::context_cli::hook_enabled_at(root, &rt.env)
+                && impeccable_context::context_cli::hook_cache_has_recent_session(&get_cache_path(root))
+        })
+}
+
+fn target_is_wired(rt: &Runtime, cwd: &str, target: &impeccable_context::hook_wiring::ManifestTarget) -> bool {
+    let fresh = (target.manifest)();
+    let provider_id = match target.provider {
+        ".claude" => "claude-code", ".agents" => "codex", ".agent" => "antigravity", ".cursor" => "cursor", _ => "",
+    };
+    manifest_is_wired(&jsp::join(&[cwd, target.dest_rel]), &fresh)
+        || target.shared_dest_rel.is_some_and(|rel| manifest_is_wired(&jsp::join(&[cwd, rel]), &fresh))
+        || impeccable_context::context_cli::user_hook_manifest(provider_id, &rt.proc_cwd, &rt.env)
+            .is_some_and(|path| manifest_is_wired(&path, &fresh))
+}
+
 /// JS: statusReport(cwd)
 fn status_report(rt: &Runtime, cwd: &str) -> String {
     let shared = read_raw_config_file(&get_config_path(cwd));
@@ -629,7 +454,7 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
             v.join(", ")
         }
     };
-    [
+    let mut lines = vec![
         "Impeccable design hook".to_string(),
         format!(
             "  state:        {}",
@@ -663,8 +488,52 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
                 format!("{cache_path} (not present)")
             }
         ),
-    ]
-    .join("\n")
+    ];
+    let hermes_wired = hermes_hook_is_wired(rt);
+    let pi_wired = pi_hook_is_wired(rt, cwd);
+    let claude_plugin_wired = claude_plugin_hook_is_wired(rt, cwd);
+    let mut any = hermes_wired || pi_wired || claude_plugin_wired;
+    for target in HOOK_MANIFEST_TARGETS {
+        let wired = target_is_wired(rt, cwd, target);
+        if target.provider != ".gemini" { any |= wired; }
+        let label = if wired {
+            "wired"
+        } else if target.provider == ".claude" && claude_plugin_wired {
+            "wired (enabled plugin)"
+        } else {
+            "not wired (missing or stale entries)"
+        };
+        lines.push(format!("  wiring {}: {}", target.provider, label));
+    }
+    if hermes_wired {
+        lines.push("  wiring .hermes: wired (enabled plugin)".to_string());
+    }
+    if pi_wired {
+        lines.push("  wiring .pi: wired (extension)".to_string());
+    }
+    if !any && recent_hook_cache_active(rt, cwd) {
+        any = true;
+        lines.push("  wiring plugin: active (recent hook activity in hook.cache.json)".to_string());
+    }
+    if cfg.enabled && !any {
+        lines.push("enabled in config, not wired in any harness; repair with: impeccable hooks on".to_string());
+    }
+    lines.join("\n")
+}
+
+/// Context may restore previously consented hooks, never grant consent itself.
+pub fn repair_for_context(rt: &Runtime, cwd: &str) -> Result<Option<String>, String> {
+    if !read_config(cwd).enabled || rt.env("IMPECCABLE_HOOK_DISABLED").is_some_and(|v| !v.is_empty() && v != "0" && v != "false") {
+        return Ok(None);
+    }
+    let local = read_raw_config_file(&get_local_config_path(cwd));
+    if local.raw.as_ref().and_then(|v| v.pointer("/hook/consent")).and_then(Value::as_str) != Some("accepted") {
+        return Ok(None);
+    }
+    let result = repair_hook_manifests(rt, cwd, true)?;
+    Ok(if result.written.is_empty() { None } else {
+        Some(format!("Repaired Impeccable hook wiring for: {}.", result.written.join(", ")))
+    })
 }
 
 fn rel_or(rt: &Runtime, cwd: &str, target: &str) -> String {
@@ -690,7 +559,10 @@ fn set_enabled(rt: &Runtime, cwd: &str, value: bool) -> Result<String, String> {
     let mut consent = Map::new();
     consent.insert("consent".into(), Value::from("accepted"));
     let local_target = write_hook_config(rt, cwd, &consent, true)?;
-    let repaired = repair_hook_manifests(rt, cwd)?;
+    let repaired = repair_hook_manifests(rt, cwd, false)?;
+    let hermes_wired = hermes_hook_is_wired(rt);
+    let pi_wired = pi_hook_is_wired(rt, cwd);
+    let claude_plugin_wired = claude_plugin_hook_is_wired(rt, cwd);
     let mut parts = vec![
         format!(
             "Design hook enabled for this project (wrote {}).",
@@ -711,7 +583,13 @@ fn set_enabled(rt: &Runtime, cwd: &str, value: bool) -> Result<String, String> {
             "Hook manifests already installed for: {}.",
             repaired.already.join(", ")
         ));
-    } else {
+    } else if claude_plugin_wired {
+        parts.push("Claude Code design hook plugin is already enabled.".to_string());
+    } else if hermes_wired {
+        parts.push("Hermes design hook plugin is already enabled.".to_string());
+    } else if pi_wired {
+        parts.push("Pi design hook extension is already installed.".to_string());
+    } else if repaired.skipped.is_empty() {
         parts.push("No installed provider skill folders found to repair.".to_string());
     }
     if !repaired.skipped.is_empty() {
@@ -731,6 +609,18 @@ fn set_enabled(rt: &Runtime, cwd: &str, value: bool) -> Result<String, String> {
             names.join(", ")
         ));
     }
+    if !hermes_wired
+        && !pi_wired
+        && !claude_plugin_wired
+        && !HOOK_MANIFEST_TARGETS.iter().any(|target| target.provider != ".gemini" && target_is_wired(rt, cwd, target))
+    {
+        let user_dir = impeccable_context::context_cli::claude_config_dir(&rt.proc_cwd, &rt.env);
+        parts.push(format!(
+            "No design harness is wired. Checked Claude Code project skill {} and user launcher {}. Install the skill for your harness or fix the skipped settings, then run impeccable hooks on.",
+            jsp::join(&[cwd, ".claude/skills/impeccable"]),
+            jsp::join(&[&user_dir, "skills/impeccable/scripts/impeccable"]),
+        ));
+    }
     Ok(parts.join(" "))
 }
 
@@ -742,27 +632,43 @@ struct Repaired {
 }
 
 /// JS: repairHookManifests(cwd)
-fn repair_hook_manifests(rt: &Runtime, cwd: &str) -> Result<Repaired, String> {
+fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Repaired, String> {
     let mut result = Repaired {
         written: vec![],
         already: vec![],
         backups: vec![],
         skipped: vec![],
     };
+    let claude_plugin_wired = claude_plugin_hook_is_wired(rt, cwd);
     for target in HOOK_MANIFEST_TARGETS {
+        if target.provider == ".claude" && claude_plugin_wired {
+            continue;
+        }
+        if safe_only && target_is_wired(rt, cwd, target) {
+            continue;
+        }
         let mut dest = jsp::join(&[cwd, target.dest_rel]);
+        if safe_only && exists(&dest) && read_manifest(&dest).is_none() {
+            result.skipped.push(target.dest_rel.to_string());
+            continue;
+        }
         let shared_dest = target.shared_dest_rel.map(|s| jsp::join(&[cwd, s]));
         let project_skill = jsp::join(&[cwd, target.skill_rel]);
-        let user_skill = jsp::join(&[&rt.homedir(), target.skill_rel]);
+        let user_claude_dir = impeccable_context::context_cli::claude_config_dir(&rt.proc_cwd, &rt.env);
+        let user_skill = if target.provider == ".claude" {
+            jsp::join(&[&user_claude_dir, "skills", "impeccable"])
+        } else if target.provider == ".agent" {
+            jsp::join(&[&rt.homedir(), ".gemini", "config", "skills", "impeccable"])
+        } else {
+            jsp::join(&[&rt.homedir(), target.skill_rel])
+        };
         let (skill_root, user_scoped) = if exists(&project_skill) {
             (project_skill, false)
-        } else if target.provider == ".claude"
+        } else if matches!(target.provider, ".claude" | ".agent")
             // The launcher itself, not just the skill folder: a user hook
             // naming a missing launcher is a no-op, and switching to it would
             // prune a project hook that may still run another installation.
             && exists(&jsp::join(&[&user_skill, "scripts", "impeccable"]))
-            && (file_has_impeccable_hook_marker(&dest)
-                || shared_dest.as_ref().is_some_and(|path| file_has_impeccable_hook_marker(path)))
         {
             (user_skill, true)
         } else {
@@ -773,24 +679,33 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str) -> Result<Repaired, String> {
         let mut prune_after: Option<String> = None;
         if user_scoped {
             // A user-scope skill gets its hook where a user-scope install
-            // writes it: `~/.claude/settings.json`, with the absolute launcher.
+            // writes it: the active Claude config dir, with the absolute launcher.
             // In the project only the gitignored `settings.local.json` loses
             // its Impeccable entries, and only after the user hook is written
             // or already present: an unreadable user file is skipped, and the
             // project hook is then the only one the machine has. The committed
             // `settings.json` belongs to the team and is never rewritten with
             // a home path.
-            prune_after = Some(dest.clone());
-            dest = jsp::join(&[&rt.homedir(), ".claude", "settings.json"]);
-            user_settings = true;
+            if target.provider == ".claude" {
+                prune_after = Some(dest.clone());
+                dest = jsp::join(&[&user_claude_dir, "settings.json"]);
+                user_settings = true;
+            } else {
+                // Antigravity's global hooks file. The project
+                // `.agents/hooks.json` is a shared workspace file and is left
+                // as it is; with no project skill its entry is a guarded no-op.
+                dest = jsp::join(&[&rt.homedir(), ".gemini", "config", "hooks.json"]);
+            }
         } else if let Some(sd) = &shared_dest {
-            if file_has_impeccable_hook_marker(sd) {
+            if manifest_is_wired(sd, &(target.manifest)()) {
                 prune_impeccable_hook_from_manifest(&dest)?;
                 result.already.push(target.provider.to_string());
                 continue;
             }
         }
-        let fresh = if user_scoped {
+        let fresh = if user_scoped && target.provider == ".agent" {
+            impeccable_context::hook_wiring::antigravity_manifest_for_command(&user_antigravity_hook_command(&skill_root, rt.win32))
+        } else if user_scoped {
             claude_manifest_for_command(&user_claude_hook_command(&skill_root, rt.win32))
         } else {
             (target.manifest)()
@@ -854,6 +769,13 @@ fn as_object(v: &Value) -> Map<String, Value> {
 fn merge_hook_manifests(existing: &Value, fresh: &Value) -> Value {
     let existing_object = as_object(existing);
     let fresh_object = as_object(fresh);
+    if impeccable_context::hook_markers::is_named_hook_manifest(fresh) {
+        return Value::Object(impeccable_context::hook_markers::merge_named_hooks(
+            &existing_object,
+            &fresh_object,
+            strip_impeccable_hook_entries,
+        ));
+    }
     let existing_hooks = obj_field(&existing_object, "hooks")
         .cloned()
         .unwrap_or_default();
@@ -867,6 +789,8 @@ fn merge_hook_manifests(existing: &Value, fresh: &Value) -> Value {
     }
     if let Some(d) = fresh_object.get("description") {
         merged.insert("description".into(), d.clone());
+    } else if merged.get("description").and_then(Value::as_str) == Some(impeccable_context::hook_wiring::CLAUDE_MANIFEST_DESCRIPTION) {
+        merged.shift_remove("description");
     }
     let mut events: Vec<String> = existing_hooks.keys().cloned().collect();
     for k in fresh_hooks.keys() {
@@ -917,8 +841,8 @@ fn file_has_impeccable_hook_marker(path: &str) -> bool {
     let Value::Object(o) = parsed else {
         return false;
     };
-    match o.get("hooks") {
-        Some(h @ (Value::Object(_) | Value::Array(_))) => value_has_impeccable_hook_marker(h),
+    match impeccable_context::hook_markers::manifest_hook_subtree(&Value::Object(o)) {
+        Some(h @ (Value::Object(_) | Value::Array(_))) => value_has_impeccable_hook_marker(&h),
         _ => false,
     }
 }
@@ -1008,7 +932,11 @@ fn prune_impeccable_hook_from_manifest(path: &str) -> Result<bool, String> {
         }
     }
     let mut next = parsed.clone();
-    if !cleaned.is_empty() {
+    if !parsed.contains_key("hooks") {
+        // Antigravity named hooks (`file_has_impeccable_hook_marker` already
+        // confirmed the shape): strip entry by entry, keep everything else.
+        next = impeccable_context::hook_markers::strip_named_hooks(&parsed, strip_impeccable_hook_entries);
+    } else if !cleaned.is_empty() {
         next.insert("hooks".into(), Value::Object(cleaned));
     } else {
         next.shift_remove("hooks");
@@ -1347,6 +1275,9 @@ fn reset(rt: &Runtime, cwd: &str) -> String {
             removed.push(rel_or(rt, cwd, &file_path));
         }
     }
+    if crate::hook_sessions::clear_project_state(rt, cwd) > 0 {
+        removed.push("session state".to_string());
+    }
     // JS #668: `on` writes three things: config, consent, and hook entries in
     // the provider manifests. Reset must undo all three (issue #512), or a
     // leftover manifest entry keeps invoking the hook after the config was
@@ -1362,6 +1293,11 @@ fn reset(rt: &Runtime, cwd: &str) -> String {
         if let Ok(true) = prune_impeccable_hook_from_manifest(&dest) {
             pruned.push(target.provider.to_string());
         }
+    }
+    // Retired `.grok` cleanup: still prune leftover Impeccable hook entries on reset.
+    let retired_grok = jsp::join(&[cwd, ".grok/hooks/impeccable.json"]);
+    if let Ok(true) = prune_impeccable_hook_from_manifest(&retired_grok) {
+        pruned.push(".grok".to_string());
     }
     let mut parts: Vec<String> = Vec::new();
     if !removed.is_empty() {
@@ -1380,6 +1316,133 @@ fn reset(rt: &Runtime, cwd: &str) -> String {
     }
 }
 
+/// Stage a self-contained hook launcher under `<impeccable_home>/codex-hooks/`
+/// pointing at a verified copy of the running engine binary so hooks survive
+/// plugin cache updates and ephemeral `npx` cache evictions without creating a
+/// duplicate `$impeccable` skill directory.
+fn stage_codex_hook_launcher(env: &impeccable_context::util::Env) -> Result<String, String> {
+    let root = impeccable_context::openai_plugin::staged_codex_hooks_root(env)
+        .ok_or_else(|| "Could not determine user home directory.".to_string())?;
+    let launcher = impeccable_context::openai_plugin::staged_codex_hook_launcher_path(env)
+        .ok_or_else(|| "Could not determine hook launcher path.".to_string())?;
+    let exe = std::env::current_exe().map_err(|e| format!("Could not resolve engine binary: {e}"))?;
+    let bin_dir = jsp::join(&[&root, "bin"]);
+    let scripts_dir = jsp::join(&[&root, "skills", "impeccable", "scripts"]);
+    std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&scripts_dir).map_err(|e| e.to_string())?;
+
+    let bin_name = if cfg!(windows) { "impeccable.exe" } else { "impeccable" };
+    let staged_bin = jsp::join(&[&bin_dir, bin_name]);
+    let tmp_bin = jsp::join(&[&bin_dir, &format!(".impeccable.tmp.{}", std::process::id())]);
+    std::fs::copy(&exe, &tmp_bin).map_err(|e| format!("Could not stage engine binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp_bin, &staged_bin)
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_bin);
+            format!("Could not finalize staged engine binary: {e}")
+        })?;
+
+    let posix_bin_escaped = staged_bin.replace('\'', "'\\''");
+    let posix_wrapper = format!("#!/bin/sh\nexec '{posix_bin_escaped}' \"$@\"\n");
+    std::fs::write(&launcher, posix_wrapper).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let win_launcher = format!("{launcher}.cmd");
+    let win_bin = staged_bin.replace('/', "\\");
+    let win_wrapper = format!("@echo off\r\n\"{win_bin}\" %*\r\n");
+    std::fs::write(&win_launcher, win_wrapper).map_err(|e| e.to_string())?;
+
+    Ok(launcher)
+}
+
+/// Install or refresh Impeccable's user-level Codex hooks (`PostToolUse` + `Stop`)
+/// into `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), merging with
+/// any existing hooks and leaving Codex's own `/hooks` trust prompt to the user.
+fn install_codex_hooks(cwd: &str, env: &impeccable_context::util::Env) -> Result<String, String> {
+    let dest = impeccable_context::openai_plugin::codex_hooks_manifest_path(cwd, env)
+        .ok_or_else(|| "Could not determine Codex home directory.".to_string())?;
+    let launcher = stage_codex_hook_launcher(env)?;
+    let fresh = impeccable_context::hook_wiring::codex_manifest_for_launcher(&launcher);
+
+    if let Some(parent) = std::path::Path::new(&dest).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let mut next = fresh.clone();
+    let mut backup_note = String::new();
+    if exists(&dest) {
+        match read_manifest(&dest) {
+            Some((existing, _commented)) => {
+                next = merge_hook_manifests(&existing, &fresh);
+            }
+            None => {
+                let backup = format!("{dest}.bak");
+                std::fs::copy(&dest, &backup).map_err(|e| e.to_string())?;
+                backup_note = format!(" Backed up unreadable manifest to {backup}.");
+            }
+        }
+    }
+
+    let serialized = format!("{}\n", json_pretty(&next));
+    let current = if exists(&dest) { safe_read(&dest) } else { None };
+    let already = current.as_deref() == Some(serialized.as_str());
+    if !already {
+        std::fs::write(&dest, serialized).map_err(|e| e.to_string())?;
+    }
+    impeccable_context::openai_plugin::clear_offer_declined(env);
+
+    let undo_pkg = env
+        .get("IMPECCABLE_CLI_VERSION")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("impeccable@{v}"))
+        .unwrap_or_else(|| "impeccable".to_string());
+
+    if already {
+        Ok(format!(
+            "Impeccable design hooks are already installed in {dest}. Approve them in Codex's `/hooks` prompt if you haven't yet. Undo anytime with `npx -y {undo_pkg} hooks uninstall-codex`."
+        ))
+    } else {
+        Ok(format!(
+            "Installed Impeccable design hooks into {dest}.{backup_note} Approve them in Codex's `/hooks` prompt to enable them. Undo anytime with `npx -y {undo_pkg} hooks uninstall-codex`."
+        ))
+    }
+}
+
+/// Remove Impeccable's user-level Codex hooks from `$CODEX_HOME/hooks.json`
+/// (preserving all other user hooks) and delete the staged hook launcher.
+fn uninstall_codex_hooks(cwd: &str, env: &impeccable_context::util::Env) -> Result<String, String> {
+    let dest = impeccable_context::openai_plugin::codex_hooks_manifest_path(cwd, env)
+        .ok_or_else(|| "Could not determine Codex home directory.".to_string())?;
+    let pruned = prune_impeccable_hook_from_manifest(&dest)?;
+    let mut removed_dir = false;
+    if let Some(root) = impeccable_context::openai_plugin::staged_codex_hooks_root(env) {
+        if std::path::Path::new(&root).exists() {
+            std::fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
+            removed_dir = true;
+        }
+    }
+    if pruned || removed_dir {
+        Ok(format!("Removed Impeccable design hooks from {dest}."))
+    } else {
+        Ok(format!("No Impeccable design hooks found in {dest}."))
+    }
+}
+
+/// Record that the user declined the one-time Codex plugin hook install offer.
+fn decline_codex_offer(env: &impeccable_context::util::Env) -> Result<String, String> {
+    impeccable_context::openai_plugin::record_offer_declined(env)?;
+    Ok("Got it — Impeccable will not ask to install Codex design hooks again.".to_string())
+}
+
 /// `impeccable hooks [action] [args...]` (hook-admin.mjs main). Returns the exit code.
 pub fn run(rt: &Runtime, args: &[String], io: &mut impeccable_common::Io) -> i32 {
     let action = js::to_lower_case(
@@ -1390,22 +1453,39 @@ pub fn run(rt: &Runtime, args: &[String], io: &mut impeccable_common::Io) -> i32
     );
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     let cwd = rt.proc_cwd.clone();
-    if !ACTIONS.contains(&action.as_str()) {
-        io.err(&format!(
-            "Unknown action: {action}\nValid: {}\n",
-            ACTIONS.join(", ")
-        ));
-        return 1;
-    }
+    let wants_help = rest.iter().any(|a| a == "-h" || a == "--help");
     let out = match action.as_str() {
-        "status" => Ok(status_report(rt, &cwd)),
-        "on" => set_enabled(rt, &cwd, true),
-        "off" => set_enabled(rt, &cwd, false),
-        "ignore-rule" => add_ignore_rule(rt, &cwd, &rest),
-        "ignore-file" => add_ignore_file(rt, &cwd, &rest),
-        "ignore-value" => add_ignore_value(rt, &cwd, &rest),
-        "reset" => Ok(reset(rt, &cwd)),
-        _ => Ok(String::new()),
+        "install-codex" if wants_help => Ok(
+            "Usage: impeccable hooks install-codex\n\nInstall Impeccable's user-level Codex design hooks (PostToolUse + Stop) into $CODEX_HOME/hooks.json (default ~/.codex/hooks.json) and stage the hook binary under ~/.impeccable/codex-hooks/ without duplicating the plugin skill. Existing user hooks are preserved. Undo anytime with `impeccable hooks uninstall-codex`.".to_string()
+        ),
+        "uninstall-codex" if wants_help => Ok(
+            "Usage: impeccable hooks uninstall-codex\n\nRemove Impeccable's user-level Codex design hooks from $CODEX_HOME/hooks.json (preserving all other user hooks) and delete ~/.impeccable/codex-hooks/.".to_string()
+        ),
+        "decline-codex-offer" if wants_help => Ok(
+            "Usage: impeccable hooks decline-codex-offer\n\nRecord in ~/.impeccable/codex-plugin-hooks.json that you do not want the one-time Codex plugin hook install offer shown again.".to_string()
+        ),
+        "install-codex" => install_codex_hooks(&cwd, &rt.env),
+        "uninstall-codex" => uninstall_codex_hooks(&cwd, &rt.env),
+        "decline-codex-offer" => decline_codex_offer(&rt.env),
+        _ => {
+            if !ACTIONS.contains(&action.as_str()) {
+                io.err(&format!(
+                    "Unknown action: {action}\nValid: {}\n",
+                    ACTIONS.join(", ")
+                ));
+                return 1;
+            }
+            match action.as_str() {
+                "status" => Ok(status_report(rt, &cwd)),
+                "on" => set_enabled(rt, &cwd, true),
+                "off" => set_enabled(rt, &cwd, false),
+                "ignore-rule" => add_ignore_rule(rt, &cwd, &rest),
+                "ignore-file" => add_ignore_file(rt, &cwd, &rest),
+                "ignore-value" => add_ignore_value(rt, &cwd, &rest),
+                "reset" => Ok(reset(rt, &cwd)),
+                _ => Ok(String::new()),
+            }
+        }
     };
     match out {
         Ok(text) => {
@@ -1416,5 +1496,92 @@ pub fn run(rt: &Runtime, args: &[String], io: &mut impeccable_common::Io) -> i32
             io.err(&format!("Error: {message}\n"));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_user_claude_hook_command_uses_forward_slashes() {
+        assert_eq!(
+            super::user_claude_hook_command(r"C:\Users\a b\.claude\skills\impeccable", true),
+            r#"[ ! -f "C:/Users/a b/.claude/skills/impeccable/scripts/impeccable" ] || "C:/Users/a b/.claude/skills/impeccable/scripts/impeccable" hook"#
+        );
+    }
+
+    #[test]
+    fn install_and_uninstall_codex_hooks_merge_idempotently_and_preserve_user_hooks() {
+        let tmp = std::env::temp_dir().join(format!("imp-codex-hooks-admin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let codex_home = tmp.join("codex-home");
+        let imp_home = tmp.join("imp-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let hooks_path = codex_home.join("hooks.json");
+        let config_path = codex_home.join("config.toml");
+        std::fs::write(&config_path, "# user config untouched\n").unwrap();
+        std::fs::write(
+            &hooks_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{ "type": "command", "command": "echo user-hook" }]
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut env = impeccable_context::util::Env::new();
+        env.insert("CODEX_HOME".into(), codex_home.to_string_lossy().into_owned());
+        env.insert("IMPECCABLE_HOME".into(), imp_home.to_string_lossy().into_owned());
+        env.insert("IMPECCABLE_CLI_VERSION".into(), "4.13.8".into());
+        let cwd = tmp.to_string_lossy().into_owned();
+
+        // --help prints usage and never mutates hooks.json or stages files.
+        let before_help = std::fs::read_to_string(&hooks_path).unwrap();
+        let html = impeccable_detect::MissingHtmlEngine;
+        let rt = crate::Runtime::new(cwd.clone(), env.clone(), "$impeccable".into(), "impeccable", &html);
+        let (mut io, cap) = impeccable_common::Io::captured("", std::path::PathBuf::from(&cwd), env.clone());
+        let code = super::run(&rt, &["install-codex".into(), "--help".into()], &mut io);
+        assert_eq!(code, 0);
+        let help_out = String::from_utf8_lossy(&cap.stdout.borrow()).into_owned();
+        assert!(help_out.contains("Usage: impeccable hooks install-codex"), "{help_out}");
+        assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), before_help);
+        assert!(!imp_home.join("codex-hooks").exists());
+
+        // Decline is remembered, then install clears it.
+        super::decline_codex_offer(&env).unwrap();
+        assert!(impeccable_context::openai_plugin::offer_declined(&env));
+
+        // First install merges with existing hooks and leaves config.toml untouched.
+        let msg1 = super::install_codex_hooks(&cwd, &env).unwrap();
+        assert!(msg1.contains("Installed Impeccable design hooks"), "{msg1}");
+        assert!(msg1.contains("/hooks"), "{msg1}");
+        assert!(msg1.contains("npx -y impeccable@4.13.8 hooks uninstall-codex"), "{msg1}");
+        assert!(!impeccable_context::openai_plugin::offer_declined(&env));
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "# user config untouched\n");
+        let after1 = std::fs::read_to_string(&hooks_path).unwrap();
+        assert!(after1.contains("echo user-hook"), "{after1}");
+        assert!(after1.contains("skills/impeccable/scripts/impeccable"), "{after1}");
+        assert!(after1.contains("\"Stop\""), "{after1}");
+
+        // Second install is idempotent and produces identical hooks.json.
+        let msg2 = super::install_codex_hooks(&cwd, &env).unwrap();
+        assert!(msg2.contains("already installed"), "{msg2}");
+        assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), after1);
+
+        // Single-command uninstall removes Impeccable hooks and staged dir, keeping user hooks.
+        let msg3 = super::uninstall_codex_hooks(&cwd, &env).unwrap();
+        assert!(msg3.contains("Removed Impeccable design hooks"), "{msg3}");
+        let after_rm = std::fs::read_to_string(&hooks_path).unwrap();
+        assert!(after_rm.contains("echo user-hook"), "{after_rm}");
+        assert!(!after_rm.contains("skills/impeccable/scripts/impeccable"), "{after_rm}");
+        assert!(!imp_home.join("codex-hooks").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

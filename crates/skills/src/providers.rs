@@ -8,8 +8,8 @@ use crate::util::{self, jsp, Env};
 pub const API_BASE: &str = "https://impeccable.style";
 
 pub const PROVIDER_DIRS: &[&str] = &[
-    ".claude", ".cursor", ".dsh", ".gemini", ".agents", ".agent", ".github", ".grok", ".hermes", ".kiro",
-    ".opencode", ".pi", ".omp", ".qoder", ".trae", ".trae-cn", ".rovodev", ".vibe",
+    ".claude", ".cursor", ".devin", ".dsh", ".gemini", ".agents", ".agent", ".github", ".hermes", ".kiro",
+    ".opencode", ".pi", ".omp", ".qoder", ".trae", ".trae-cn", ".rovodev", ".vibe", "workspace",
 ];
 
 const PROVIDER_ALIASES: &[(&str, &str)] = &[
@@ -23,35 +23,36 @@ const PROVIDER_ALIASES: &[(&str, &str)] = &[
     ("cursor", ".cursor"),
     ("deepseek", ".dsh"),
     ("deepseek-harness", ".dsh"),
+    ("devin", ".devin"),
     ("dsh", ".dsh"),
     ("gemini", ".gemini"),
     ("github", ".github"),
-    ("grok", ".grok"),
-    ("grok-build", ".grok"),
     ("hermes", ".hermes"),
-    ("xai", ".grok"),
     ("kiro", ".kiro"),
+    ("muse", "workspace"),
     ("opencode", ".opencode"),
     ("pi", ".pi"),
     ("omp", ".omp"),
     ("oh-my-pi", ".omp"),
     ("qoder", ".qoder"),
+    ("replit", ".agents"),
     ("rovo-dev", ".rovodev"),
     ("rovodev", ".rovodev"),
     ("trae", ".trae"),
     ("trae-cn", ".trae-cn"),
     ("vibe", ".vibe"),
+    ("windsurf", ".devin"),
 ];
 
 const PROVIDER_DISPLAY: &[(&str, &str, &str)] = &[
     (".agent", "Antigravity", "antigravity"),
     (".agents", "Codex CLI", "codex"),
     (".claude", "Claude Code", "claude"),
-    (".cursor", "Cursor", "cursor"),
+    (".cursor", "Grok Build", "cursor"),
+    (".devin", "Devin", "devin"),
     (".dsh", "DeepSeek Harness", "dsh"),
     (".gemini", "Gemini CLI", "gemini"),
     (".github", "GitHub Copilot", "github"),
-    (".grok", "Grok Build", "grok"),
     (".hermes", "Hermes Agent", "hermes"),
     (".kiro", "Kiro", "kiro"),
     (".opencode", "OpenCode", "opencode"),
@@ -62,14 +63,26 @@ const PROVIDER_DISPLAY: &[(&str, &str, &str)] = &[
     (".trae", "Trae", "trae"),
     (".trae-cn", "Trae CN", "trae-cn"),
     (".vibe", "Mistral Vibe", "vibe"),
+    ("workspace", "Muse", "muse"),
 ];
 
+/// Harnesses that read another provider's dir: (input name, label, provider
+/// dir). Replit Agent loads `.agents/skills` exactly as Codex CLI does, so it
+/// is a second harness on `.agents` rather than a provider of its own (#1019).
+const SHARED_DIR_HARNESSES: &[(&str, &str, &str)] = &[("replit", "Replit Agent", ".agents")];
+
 pub const PROVIDER_INPUT_ORDER: &[&str] = &[
-    "antigravity", "claude", "codex", "cursor", "dsh", "gemini", "github", "grok", "hermes", "kiro",
-    "opencode", "pi", "omp", "qoder", "trae", "trae-cn", "rovo-dev", "vibe",
+    "antigravity", "claude", "codex", "replit", "cursor", "devin", "dsh", "gemini", "github", "hermes", "kiro",
+    "opencode", "pi", "omp", "qoder", "trae", "trae-cn", "rovo-dev", "vibe", "muse",
 ];
 
 pub const DEFAULT_TARGETS: &[&str] = &[".claude", ".agents"];
+
+/// Every harness the skill installs into, as (provider dir, label, input name): the `PROVIDER_DISPLAY` rows, then
+/// the harnesses that read another provider's dir. For `impeccable harnesses --catalog` (REN-3043).
+pub fn skill_harnesses() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    PROVIDER_DISPLAY.iter().copied().chain(SHARED_DIR_HARNESSES.iter().map(|(input, label, dir)| (*dir, *label, *input)))
+}
 const IGNORED_SKILL_DIR_NAMES: &[&str] = &["codex-primary-runtime"];
 
 /// JS: opencodeGlobalConfigDir(home)
@@ -83,18 +96,21 @@ pub fn opencode_global_config_dir(env: &Env, home: &str) -> String {
     jsp::join(&[home, ".config", "opencode"])
 }
 
-/// JS: hermesGlobalHome(home): honor $HERMES_HOME only when it sits under
-/// `home` (resolved against cwd like `path.resolve`).
-pub fn hermes_global_home(env: &Env, cwd: &str, home: &str) -> String {
-    if let Some(env_home) = env.get("HERMES_HOME").filter(|v| !v.is_empty()) {
-        let resolved_env = jsp::resolve(cwd, &[env_home]);
-        let resolved_home = jsp::resolve(cwd, &[home]);
-        if resolved_env == resolved_home || resolved_env.starts_with(&format!("{resolved_home}/")) {
-            return resolved_env;
+/// Devin CLI and Desktop share one global config dir: `%APPDATA%\devin` on
+/// Windows, else `$XDG_CONFIG_HOME/devin`, else `~/.config/devin`.
+pub fn devin_global_config_dir(env: &Env, _cwd: &str, home: &str) -> String {
+    if cfg!(windows) {
+        if let Some(v) = env.get("APPDATA").filter(|v| !v.is_empty()) {
+            return jsp::join(&[v, "devin"]);
         }
     }
-    jsp::join(&[home, ".hermes"])
+    if let Some(v) = env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return jsp::join(&[v, "devin"]);
+    }
+    jsp::join(&[home, ".config", "devin"])
 }
+
+pub use impeccable_context::hermes::hermes_global_home;
 
 /// JS: dshGlobalHome(home): honor $DSH_HOME only when it sits under `home`
 /// (resolved against cwd like `path.resolve`), mirroring hermesGlobalHome.
@@ -119,17 +135,39 @@ pub fn dsh_global_home(env: &Env, cwd: &str, home: &str) -> String {
 fn home_skills_dir_override(env: &Env, cwd: &str, provider: &str, home: &str) -> Option<String> {
     match provider {
         ".agent" => Some(jsp::join(&[home, ".gemini", "config", "skills"])),
+        ".devin" => Some(jsp::join(&[&devin_global_config_dir(env, cwd, home), "skills"])),
         ".dsh" => Some(jsp::join(&[&dsh_global_home(env, cwd, home), "skills"])),
         ".hermes" => Some(jsp::join(&[&hermes_global_home(env, cwd, home), "skills"])),
-        ".pi" => Some(jsp::join(&[home, ".pi", "agent", "skills"])),
+        ".pi" => Some(impeccable_context::pi::global_skills_dir(home)),
         ".omp" => Some(jsp::join(&[home, ".omp", "agent", "skills"])),
         ".opencode" => Some(jsp::join(&[&opencode_global_config_dir(env, home), "skills"])),
+        // Muse (Meta's personal agent) keeps user custom skills in
+        // ~/workspace/custom-skills/<name>/SKILL.md, not in a dot-dir.
+        "workspace" => Some(jsp::join(&[home, "workspace", "custom-skills"])),
         _ => None,
     }
 }
 
+/// The folder under a provider's config dir that holds its skills, on both
+/// the bundle side (`<bundle>/<provider>/<name>`) and the generated-output
+/// side. Every provider uses `skills` except Muse, whose layout is
+/// `workspace/custom-skills`.
+pub fn skills_dir_name(provider: &str) -> &'static str {
+    match provider {
+        "workspace" => "custom-skills",
+        _ => "skills",
+    }
+}
+
+/// Providers with no project-level skills folder at all. Muse reads user
+/// custom skills from ~/workspace/custom-skills only, so a project-scope
+/// install target for it can never be read back by Muse.
+pub fn is_user_only_provider(provider: &str) -> bool {
+    provider == "workspace"
+}
+
 fn has_home_override(provider: &str) -> bool {
-    matches!(provider, ".agent" | ".dsh" | ".hermes" | ".pi" | ".omp" | ".opencode")
+    matches!(provider, ".agent" | ".devin" | ".dsh" | ".hermes" | ".pi" | ".omp" | ".opencode" | "workspace")
 }
 
 /// Everything the scans need from the process: env, cwd, and the resolved
@@ -155,23 +193,43 @@ impl Sys {
 
     /// JS: isHomeDir(root)
     pub fn is_home_dir(&self, root: &str) -> bool {
-        if root == self.home {
-            return true;
-        }
-        match (util::realpath(root), util::realpath(&self.home)) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        }
+        impeccable_context::util::is_home_dir(root, &self.home)
     }
 
     /// JS: providerSkillsDirCandidates(root, provider, scope)
     pub fn provider_skills_dir_candidates(&self, root: &str, provider: &str, scope: Option<Scope>) -> Vec<String> {
-        if scope == Some(Scope::User) {
-            return vec![self.user_provider_skills_dir(root, provider)];
+        if is_user_only_provider(provider) {
+            // Muse has no project layout: its candidates exist only at user
+            // scope. Returning the global custom-skills dir at project scope
+            // made a global install hide a missing project install, and let
+            // `update --project` rewrite the global copy. An inferred scope
+            // (None) sees the global dir only when the root is the home dir
+            // itself, mirroring the home-override handling below.
+            if scope == Some(Scope::Project) || (scope.is_none() && !self.is_home_dir(root)) {
+                return Vec::new();
+            }
+            let home = self.home.clone();
+            return vec![self.user_provider_skills_dir(&home, provider)];
         }
-        let mut dirs = vec![jsp::join(&[root, provider, "skills"])];
-        if scope != Some(Scope::Project) && has_home_override(provider) && self.is_home_dir(root) {
-            dirs.insert(0, self.user_provider_skills_dir(root, provider));
+        let mut dirs = if scope == Some(Scope::User) {
+            vec![self.user_provider_skills_dir(root, provider)]
+        } else {
+            let mut dirs = vec![jsp::join(&[root, provider, "skills"])];
+            if scope != Some(Scope::Project) && has_home_override(provider) && self.is_home_dir(root) {
+                dirs.insert(0, self.user_provider_skills_dir(root, provider));
+            }
+            dirs
+        };
+        // Claude Code reads user skills from $CLAUDE_CONFIG_DIR/skills when that is set
+        // (REN-2029): a copy there is found, named and updated like the home one. Fresh
+        // installs still go to ~/.claude/skills, where their hooks point.
+        if provider == ".claude" && scope != Some(Scope::Project) && self.is_home_dir(root) {
+            if let Some(dir) = self.env.get("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+                let skills = jsp::join(&[&jsp::resolve(&self.cwd, &[dir]), "skills"]);
+                if !dirs.contains(&skills) {
+                    dirs.insert(0, skills);
+                }
+            }
         }
         dirs
     }
@@ -184,10 +242,10 @@ impl Sys {
             .collect()
     }
 
-    /// JS: findProjectRoot()
+    /// JS: findProjectRoot(), stopping at home: a `.git` there is not a project (#1692).
     pub fn find_project_root(&self) -> String {
         let mut dir = self.cwd.clone();
-        while dir != jsp::dirname(&dir) {
+        while dir != jsp::dirname(&dir) && !self.is_home_dir(&dir) {
             if util::exists(&jsp::join(&[&dir, ".git"])) {
                 return dir;
             }
@@ -203,16 +261,19 @@ impl Sys {
 
     /// JS: getSkillsVersion(root, scope)
     pub fn get_skills_version(&self, root: &str, scope: Option<Scope>) -> Option<String> {
-        for d in PROVIDER_DIRS {
-            for skills_dir in self.provider_skills_dir_candidates(root, d, scope) {
-                let skill_md = jsp::join(&[&skills_dir, "impeccable", "SKILL.md"]);
-                if !util::exists(&skill_md) {
-                    continue;
-                }
-                let Ok(content) = util::read_text(&skill_md) else { continue };
-                if let Some(v) = extract_version(&content) {
-                    return Some(v);
-                }
+        PROVIDER_DIRS.iter().find_map(|d| self.provider_skills_version(root, d, scope))
+    }
+
+    /// The version of the impeccable skill in one provider's skills dir.
+    pub fn provider_skills_version(&self, root: &str, provider: &str, scope: Option<Scope>) -> Option<String> {
+        for skills_dir in self.provider_skills_dir_candidates(root, provider, scope) {
+            let skill_md = jsp::join(&[&skills_dir, "impeccable", "SKILL.md"]);
+            if !util::exists(&skill_md) {
+                continue;
+            }
+            let Ok(content) = util::read_text(&skill_md) else { continue };
+            if let Some(v) = extract_version(&content) {
+                return Some(v);
             }
         }
         None
@@ -233,10 +294,11 @@ impl Sys {
         None
     }
 
-    /// JS: migrateUnprefixImpeccable(root, scope)
-    pub fn migrate_unprefix_impeccable(&self, root: &str, scope: Option<Scope>) -> usize {
+    /// JS: migrateUnprefixImpeccable(root, scope), over `providers` only, so
+    /// a scoped update leaves the installs it excludes alone.
+    pub fn migrate_unprefix_impeccable(&self, root: &str, scope: Option<Scope>, providers: &[&str]) -> usize {
         let mut migrated = 0;
-        for d in PROVIDER_DIRS {
+        for d in providers {
             for skills_dir in self.existing_skills_dirs(root, d, scope) {
                 let Some(entries) = util::read_dir_names(&skills_dir) else { continue };
                 for name in entries {
@@ -324,20 +386,7 @@ impl Sys {
     /// JS: collectInstallDetections(root, home)
     pub fn collect_install_detections(&self, root: &str) -> Vec<Detection> {
         let home = self.home.as_str();
-        let mut detections = Vec::new();
-        for provider in PROVIDER_DIRS {
-            let found_path = jsp::join(&[root, provider]);
-            if !util::exists(&found_path) {
-                continue;
-            }
-            detections.push(Detection {
-                provider,
-                scope: Scope::Project,
-                found_path,
-                has_real_skills: has_real_skill_entries(&jsp::join(&[root, provider, "skills"])),
-            });
-        }
-        // Shared probe pair for env-relocated config dirs (OpenCode, DSH):
+        // Shared probe pair for env-relocated config dirs (OpenCode, DSH, Devin):
         // the harness-specific user skills dir plus a direct
         // `<config-dir>/skills` fallback.
         let config_dir_detection = |provider: &'static str, found: String| {
@@ -347,33 +396,64 @@ impl Sys {
             ]);
             (found, probes)
         };
-        for hint in GLOBAL_HARNESS_HINTS {
-            let (found_path, probe_paths) = match hint {
-                Hint::Home(rel, provider) => {
-                    let found = jsp::join(&[home, rel]);
+        let mut hinted = Vec::new();
+        for hint in HARNESS_HINTS {
+            let harness = hint.harness();
+            let Some((provider, _)) = harness_display_name(harness) else { continue };
+            let (scope, found_path, probe_paths) = match hint {
+                Hint::Project(rel, _) => (Scope::Project, jsp::join(&[root, rel]), vec![jsp::join(&[root, provider, "skills"])]),
+                Hint::Home(rel, _) => {
                     let probes = unique_paths(vec![
                         self.user_provider_skills_dir(home, provider),
                         jsp::join(&[home, rel, "skills"]),
                     ]);
-                    (found, probes)
+                    (Scope::User, jsp::join(&[home, rel]), probes)
                 }
-                Hint::OpencodeConfig(provider) => {
-                    config_dir_detection(provider, opencode_global_config_dir(&self.env, home))
-                }
-                Hint::DshHome(provider) => {
-                    config_dir_detection(provider, dsh_global_home(&self.env, &self.cwd, home))
+                Hint::ConfigDir(dir, _) => {
+                    let (found, probes) = config_dir_detection(provider, dir(&self.env, &self.cwd, home));
+                    (Scope::User, found, probes)
                 }
             };
             if !util::exists(&found_path) {
                 continue;
             }
-            detections.push(Detection {
-                provider: hint.provider(),
-                scope: Scope::User,
+            hinted.push(Detection {
+                provider,
+                scope,
                 found_path,
                 has_real_skills: probe_paths.iter().any(|p| has_real_skill_entries(p)),
+                harness,
             });
         }
+        // A provider dir in the project root is the generic signal; a project
+        // hint for the same dir is the specific one and stands in for it.
+        let mut detections = Vec::new();
+        for provider in PROVIDER_DIRS {
+            // Muse is user-scope only: a `workspace/` folder in a project
+            // root is a common monorepo layout, not a Muse mark, so the
+            // generic project-dir signal must not fire for it. Muse is
+            // detected through its home hint (~/workspace/custom-skills).
+            if *provider == "workspace" {
+                continue;
+            }
+            if hinted.iter().any(|d| d.scope == Scope::Project && d.provider == *provider) {
+                continue;
+            }
+            let found_path = jsp::join(&[root, provider]);
+            if !util::exists(&found_path) {
+                continue;
+            }
+            detections.push(Detection {
+                provider,
+                scope: Scope::Project,
+                found_path,
+                has_real_skills: has_real_skill_entries(&jsp::join(&[root, provider, "skills"])),
+                harness: provider_harness(provider),
+            });
+        }
+        let (project, user): (Vec<Detection>, Vec<Detection>) = hinted.into_iter().partition(|d| d.scope == Scope::Project);
+        detections.extend(project);
+        detections.extend(user);
         detections
     }
 
@@ -389,12 +469,14 @@ impl Sys {
         DEFAULT_TARGETS.to_vec()
     }
 
-    /// JS: resolveUpdateTarget({projectRoot, home, explicitScope})
-    pub fn resolve_update_target(&self, project_root: &str, explicit_scope: Option<Scope>) -> Option<UpdateTarget> {
+    /// JS: resolveUpdateTarget({projectRoot, home, explicitScope}). `only`
+    /// (`update --providers`) keeps just those providers' installs.
+    pub fn resolve_update_target(&self, project_root: &str, explicit_scope: Option<Scope>, only: Option<&[&'static str]>) -> Option<UpdateTarget> {
+        let keep = |found: Vec<&'static str>| -> Vec<&'static str> { found.into_iter().filter(|p| only.map_or(true, |o| o.contains(p))).collect() };
         let home = self.home.clone();
         let home_rooted = self.is_home_dir(project_root);
         if home_rooted && explicit_scope.is_none() {
-            let providers = self.find_installed_providers(&home, None);
+            let providers = keep(self.find_installed_providers(&home, None));
             return if providers.is_empty() {
                 None
             } else {
@@ -407,9 +489,9 @@ impl Sys {
         let project_providers = if home_rooted {
             Vec::new()
         } else {
-            self.find_impeccable_providers(project_root, Some(Scope::Project))
+            keep(self.find_impeccable_providers(project_root, Some(Scope::Project)))
         };
-        let user_providers = self.find_impeccable_providers(&home, Some(Scope::User));
+        let user_providers = keep(self.find_impeccable_providers(&home, Some(Scope::User)));
         match explicit_scope {
             Some(Scope::User) => {
                 return if user_providers.is_empty() {
@@ -422,7 +504,7 @@ impl Sys {
                 return if project_providers.is_empty() {
                     None
                 } else {
-                    Some(UpdateTarget::Resolved { root: project_root.to_string(), scope: Some(Scope::Project), agent_scope: Some(Scope::Project), providers: project_providers, scope_label: "this project" })
+                    Some(UpdateTarget::Resolved { root: project_root.to_string(), scope: Some(Scope::Project), agent_scope: Some(Scope::Project), providers: project_providers, scope_label: "project" })
                 };
             }
             None => {}
@@ -431,7 +513,7 @@ impl Sys {
             return Some(UpdateTarget::Ambiguous { project_providers, user_providers });
         }
         if !project_providers.is_empty() {
-            return Some(UpdateTarget::Resolved { root: project_root.to_string(), scope: Some(Scope::Project), agent_scope: Some(Scope::Project), providers: project_providers, scope_label: "this project" });
+            return Some(UpdateTarget::Resolved { root: project_root.to_string(), scope: Some(Scope::Project), agent_scope: Some(Scope::Project), providers: project_providers, scope_label: "project" });
         }
         if !user_providers.is_empty() {
             return Some(UpdateTarget::Resolved { root: home, scope: Some(Scope::User), agent_scope: Some(Scope::User), providers: user_providers, scope_label: "user level" });
@@ -448,43 +530,60 @@ pub enum UpdateTarget {
     Ambiguous { project_providers: Vec<&'static str>, user_providers: Vec<&'static str> },
 }
 
+/// Where a harness leaves its mark, and which harness (by input name).
 enum Hint {
+    /// A file or dir in the project root: a project-scope detection.
+    Project(&'static str, &'static str),
     Home(&'static str, &'static str),
-    OpencodeConfig(&'static str),
-    /// `$DSH_HOME` relocates the whole config root, so detection must probe
-    /// the resolved home (which falls back to `~/.dsh`) rather than a fixed
-    /// relative path; a plain `Home` hint would miss a DSH_HOME-only setup.
-    DshHome(&'static str),
+    /// Config root resolved from `(env, cwd, home)`, for harnesses whose root
+    /// an env var or OS convention relocates.
+    ConfigDir(fn(&Env, &str, &str) -> String, &'static str),
+}
+
+fn opencode_hint_dir(env: &Env, _cwd: &str, home: &str) -> String {
+    opencode_global_config_dir(env, home)
 }
 
 impl Hint {
-    fn provider(&self) -> &'static str {
+    fn harness(&self) -> &'static str {
         match self {
-            Hint::Home(_, p) | Hint::OpencodeConfig(p) | Hint::DshHome(p) => p,
+            Hint::Project(_, h) | Hint::Home(_, h) | Hint::ConfigDir(_, h) => h,
         }
     }
 }
 
-const GLOBAL_HARNESS_HINTS: &[Hint] = &[
-    Hint::Home(".agent", ".agent"),
-    Hint::Home(".gemini/antigravity", ".agent"),
-    Hint::Home(".gemini/antigravity-cli", ".agent"),
-    Hint::Home(".gemini/antigravity-ide", ".agent"),
-    Hint::Home(".claude", ".claude"),
-    Hint::Home(".codex", ".agents"),
-    Hint::Home(".cursor", ".cursor"),
-    Hint::DshHome(".dsh"),
-    Hint::Home(".gemini", ".gemini"),
-    Hint::Home(".grok", ".grok"),
-    Hint::Home(".hermes", ".hermes"),
-    Hint::Home(".kiro", ".kiro"),
-    Hint::Home(".opencode", ".opencode"),
-    Hint::OpencodeConfig(".opencode"),
-    Hint::Home(".pi", ".pi"),
-    Hint::Home(".omp", ".omp"),
-    Hint::Home(".qoder", ".qoder"),
-    Hint::Home(".rovodev", ".rovodev"),
-    Hint::Home(".vibe", ".vibe"),
+const HARNESS_HINTS: &[Hint] = &[
+    // Every Replit project carries `.replit` at its root; Replit Agent reads
+    // `.agents/skills`, so this marks the `.agents` install as Replit (#1019).
+    Hint::Project(".replit", "replit"),
+    Hint::Home(".agent", "antigravity"),
+    Hint::Home(".gemini/antigravity", "antigravity"),
+    Hint::Home(".gemini/antigravity-cli", "antigravity"),
+    Hint::Home(".gemini/antigravity-ide", "antigravity"),
+    Hint::Home(".claude", "claude"),
+    Hint::Home(".codex", "codex"),
+    Hint::Home(".cursor", "cursor"),
+    Hint::Home(".codeium/windsurf", "devin"),
+    Hint::ConfigDir(devin_global_config_dir, "devin"),
+    // `$DSH_HOME` relocates the whole config root, so detection must probe
+    // the resolved home (which falls back to `~/.dsh`) rather than a fixed
+    // relative path; a plain `Home` hint would miss a DSH_HOME-only setup.
+    Hint::ConfigDir(dsh_global_home, "dsh"),
+    Hint::Home(".gemini", "gemini"),
+    Hint::Home(".hermes", "hermes"),
+    Hint::Home(".kiro", "kiro"),
+    Hint::Home(".opencode", "opencode"),
+    Hint::ConfigDir(opencode_hint_dir, "opencode"),
+    Hint::Home(".pi", "pi"),
+    Hint::Home(".omp", "omp"),
+    Hint::Home(".qoder", "qoder"),
+    Hint::Home(".rovodev", "rovo-dev"),
+    Hint::Home(".vibe", "vibe"),
+    // Muse detection signal: the custom-skills folder inside the user's
+    // Muse workspace. This is an assumption documented in the PR: Muse has
+    // no dot-dir config folder, and ~/workspace/custom-skills is where its
+    // user skills live, so its presence is the most specific on-disk mark.
+    Hint::Home("workspace/custom-skills", "muse"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,6 +608,16 @@ pub struct Detection {
     pub scope: Scope,
     pub found_path: String,
     pub has_real_skills: bool,
+    /// The harness that produced this detection, as its input name
+    /// (`codex`, `replit`); one provider dir can host more than one.
+    pub harness: &'static str,
+}
+
+impl Detection {
+    /// The harness name shown in the detected list.
+    pub fn label(&self) -> &'static str {
+        harness_display_name(self.harness).map(|(_, label)| label).unwrap_or(self.harness)
+    }
 }
 
 fn unique_paths(paths: Vec<String>) -> Vec<String> {
@@ -522,7 +631,7 @@ fn unique_paths(paths: Vec<String>) -> Vec<String> {
 }
 
 /// `e === 'impeccable' || e.endsWith('-impeccable') || e === 'teach-impeccable' || e.endsWith('-teach-impeccable')`
-fn is_impeccable_skill_name(e: &str) -> bool {
+pub(crate) fn is_impeccable_skill_name(e: &str) -> bool {
     e == "impeccable" || e.ends_with("-impeccable") || e == "teach-impeccable" || e.ends_with("-teach-impeccable")
 }
 
@@ -702,6 +811,20 @@ pub fn provider_input_name(provider: &str) -> String {
         .unwrap_or_else(|| provider.strip_prefix('.').unwrap_or(provider).to_string())
 }
 
+/// The provider dir and label for a harness input name such as `replit`.
+pub fn harness_display_name(input: &str) -> Option<(&'static str, &'static str)> {
+    PROVIDER_DISPLAY
+        .iter()
+        .find(|(_, _, i)| *i == input)
+        .map(|(p, name, _)| (*p, *name))
+        .or_else(|| SHARED_DIR_HARNESSES.iter().find(|(i, _, _)| *i == input).map(|(_, name, p)| (*p, *name)))
+}
+
+/// The harness a provider dir belongs to (its `PROVIDER_DISPLAY` row).
+fn provider_harness(provider: &'static str) -> &'static str {
+    PROVIDER_DISPLAY.iter().find(|(p, _, _)| *p == provider).map(|(_, _, input)| *input).unwrap_or(provider)
+}
+
 /// JS: providerDisplayName(provider)
 pub fn provider_display_name(provider: &str) -> String {
     PROVIDER_DISPLAY
@@ -709,11 +832,6 @@ pub fn provider_display_name(provider: &str) -> String {
         .find(|(p, _, _)| *p == provider)
         .map(|(_, name, _)| name.to_string())
         .unwrap_or_else(|| provider.to_string())
-}
-
-/// JS: formatProviderList(providers)
-pub fn format_provider_list(providers: &[&str]) -> String {
-    providers.iter().map(|p| provider_input_name(p)).collect::<Vec<_>>().join(", ")
 }
 
 /// JS: formatPathForDisplay(path, home)
@@ -738,15 +856,29 @@ pub fn unique_providers(detections: &[&Detection]) -> Vec<&'static str> {
     out
 }
 
+/// The harness input names behind a set of detections, in order, once each.
+pub fn unique_harnesses(detections: &[&Detection]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for d in detections {
+        if !out.contains(&d.harness) {
+            out.push(d.harness);
+        }
+    }
+    out
+}
+
 /// JS: defaultDetectedProviders(detections)
 pub fn default_detected_providers(detections: &[Detection]) -> Vec<&'static str> {
+    unique_providers(&default_detections(detections))
+}
+
+/// The detections that preselect harnesses: project ones, else user ones.
+pub fn default_detections(detections: &[Detection]) -> Vec<&Detection> {
     let project: Vec<&Detection> = detections.iter().filter(|d| d.scope == Scope::Project).collect();
-    let project_providers = unique_providers(&project);
-    if !project_providers.is_empty() {
-        return project_providers;
+    if !project.is_empty() {
+        return project;
     }
-    let user: Vec<&Detection> = detections.iter().filter(|d| d.scope == Scope::User).collect();
-    unique_providers(&user)
+    detections.iter().filter(|d| d.scope == Scope::User).collect()
 }
 
 /// JS: normalizeInstallScope(value)
@@ -814,6 +946,115 @@ mod tests {
     }
 
     #[test]
+    fn devin_provider_resolves_paths() {
+        assert_eq!(normalize_provider_name("devin"), Some(".devin"));
+        assert_eq!(normalize_provider_name("windsurf"), Some(".devin"));
+
+        let home = if cfg!(windows) { r"C:\Users\u" } else { "/home/u" };
+        let appdata = if cfg!(windows) { r"C:\Users\u\AppData\Roaming" } else { "/appdata" };
+        let xdg = if cfg!(windows) { r"C:\xdg" } else { "/xdg" };
+        let with_env = |pairs: &[(&str, &str)]| {
+            let mut env = Env::new();
+            for (k, v) in pairs {
+                env.insert((*k).into(), (*v).into());
+            }
+            Sys { env, cwd: home.into(), home: home.into() }
+        };
+        let skills_dir = |sys: &Sys| sys.user_provider_skills_dir(home, ".devin");
+
+        // Neither variable: ~/.config/devin on every OS.
+        assert_eq!(skills_dir(&with_env(&[])), jsp::join(&[home, ".config", "devin", "skills"]));
+        // XDG_CONFIG_HOME alone relocates the root on every OS.
+        assert_eq!(skills_dir(&with_env(&[("XDG_CONFIG_HOME", xdg)])), jsp::join(&[xdg, "devin", "skills"]));
+        // APPDATA wins over XDG_CONFIG_HOME on Windows and is ignored elsewhere.
+        let both = skills_dir(&with_env(&[("APPDATA", appdata), ("XDG_CONFIG_HOME", xdg)]));
+        let expected_root = if cfg!(windows) { appdata } else { xdg };
+        assert_eq!(both, jsp::join(&[expected_root, "devin", "skills"]));
+        let appdata_only = skills_dir(&with_env(&[("APPDATA", appdata)]));
+        let expected = if cfg!(windows) { jsp::join(&[appdata, "devin", "skills"]) } else { jsp::join(&[home, ".config", "devin", "skills"]) };
+        assert_eq!(appdata_only, expected);
+
+        let sys = with_env(&[]);
+        assert_eq!(sys.provider_skills_dir_candidates("/project", ".devin", Some(Scope::Project)), vec![jsp::join(&["/project", ".devin", "skills"])]);
+    }
+
+    #[test]
+    fn a_claude_copy_in_claude_config_dir_is_found_beside_the_home_one() {
+        // Catches (REN-2029): an older Impeccable in $CLAUDE_CONFIG_DIR/skills wins over a project
+        // install while install's warning and `update --user` only look in ~/.claude/skills.
+        let tmp = std::env::temp_dir().join(format!("impeccable-ccd-{}", std::process::id()));
+        let (home, config) = (tmp.join("home"), tmp.join("claude-b"));
+        let skill = config.join("skills").join("impeccable");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: impeccable\nversion: 4.8.2\n---\n").unwrap();
+        let (home, config) = (home.to_string_lossy().to_string(), config.to_string_lossy().to_string());
+        let mut env = Env::new();
+        env.insert("CLAUDE_CONFIG_DIR".into(), config.clone());
+        let sys = Sys { env, cwd: home.clone(), home: home.clone() };
+
+        assert_eq!(sys.get_skills_version(&home, Some(Scope::User)).as_deref(), Some("4.8.2"));
+        assert_eq!(sys.is_already_installed(&home, Some(Scope::User)), Some(".claude"));
+        // Installs still land where the hooks point.
+        assert_eq!(sys.user_provider_skills_dir(&home, ".claude"), jsp::join(&[&home, ".claude", "skills"]));
+        // A project is never read through it, and without the variable nothing changes.
+        assert_eq!(sys.provider_skills_dir_candidates("/project", ".claude", None), vec![jsp::join(&["/project", ".claude", "skills"])]);
+        let plain = Sys { env: Env::new(), cwd: home.clone(), home: home.clone() };
+        assert_eq!(plain.provider_skills_dir_candidates(&home, ".claude", Some(Scope::User)), vec![jsp::join(&[&home, ".claude", "skills"])]);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn a_git_repo_in_home_is_not_the_project_root() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-root-{}", std::process::id()));
+        let home = tmp.join("home");
+        for d in [".git", "proj/sub", "repo/.git", "repo/src"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let at = |cwd: std::path::PathBuf| {
+            let (cwd, home) = (cwd.to_string_lossy().to_string(), home.to_string_lossy().to_string());
+            Sys { env: Env::new(), cwd, home }.find_project_root()
+        };
+        assert_eq!(at(home.join("proj/sub")), home.join("proj/sub").to_string_lossy());
+        assert_eq!(at(home.join("repo/src")), home.join("repo").to_string_lossy());
+        assert_eq!(at(home.clone()), home.to_string_lossy());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn replit_aliases_agents_without_displacing_codex() {
+        assert_eq!(normalize_provider_name("replit"), Some(".agents"));
+        assert_eq!(provider_display_name(".agents"), "Codex CLI");
+        assert_eq!(provider_input_name(".agents"), "codex");
+        assert_eq!(harness_display_name("replit"), Some((".agents", "Replit Agent")));
+        assert_eq!(harness_display_name("codex"), Some((".agents", "Codex CLI")));
+        assert_eq!(provider_harness(".agents"), "codex");
+    }
+
+    #[test]
+    fn grok_build_maps_to_cursor_and_grok_tui_is_retired() {
+        assert_eq!(normalize_provider_name("cursor"), Some(".cursor"));
+        assert_eq!(provider_display_name(".cursor"), "Grok Build");
+        assert_eq!(provider_input_name(".cursor"), "cursor");
+        assert_eq!(harness_display_name("cursor"), Some((".cursor", "Grok Build")));
+        assert_eq!(normalize_provider_name("grok"), None);
+        assert_eq!(normalize_provider_name("grok-build"), None);
+        assert_eq!(harness_display_name("grok"), None);
+    }
+
+    #[test]
+    fn every_hint_and_picker_entry_names_a_known_harness() {
+        for hint in HARNESS_HINTS {
+            assert!(harness_display_name(hint.harness()).is_some(), "hint harness {}", hint.harness());
+        }
+        for input in PROVIDER_INPUT_ORDER {
+            assert!(harness_display_name(input).is_some(), "picker input {input}");
+        }
+        for provider in PROVIDER_DIRS {
+            assert!(harness_display_name(provider_harness(provider)).is_some(), "provider dir {provider}");
+        }
+    }
+
+    #[test]
     fn dsh_provider_resolves() {
         assert_eq!(normalize_provider_name("dsh"), Some(".dsh"));
         assert_eq!(normalize_provider_name("deepseek"), Some(".dsh"));
@@ -871,6 +1112,42 @@ mod tests {
             let env = Env::from([("DSH_HOME".into(), value.into())]);
             assert_eq!(dsh_global_home(&env, home, home), expected);
         }
+    }
+
+    #[test]
+    fn muse_provider_resolves_paths() {
+        assert_eq!(normalize_provider_name("muse"), Some("workspace"));
+        assert_eq!(normalize_provider_name("workspace"), Some("workspace"));
+        assert_eq!(provider_display_name("workspace"), "Muse");
+        assert_eq!(provider_input_name("workspace"), "muse");
+        assert_eq!(harness_display_name("muse"), Some(("workspace", "Muse")));
+
+        let home = if cfg!(windows) { r"C:\Users\u" } else { "/home/u" };
+        let sys = Sys { env: Env::new(), cwd: home.into(), home: home.into() };
+
+        // User scope: Muse custom skills live in ~/workspace/custom-skills.
+        assert_eq!(sys.user_provider_skills_dir(&home, "workspace"), jsp::join(&[home, "workspace", "custom-skills"]));
+        assert_eq!(
+            sys.provider_skills_dir_candidates(&home, "workspace", Some(Scope::User)),
+            vec![jsp::join(&[home, "workspace", "custom-skills"])]
+        );
+
+        // Muse is user-only with a nonstandard skills folder name.
+        assert_eq!(skills_dir_name("workspace"), "custom-skills");
+        assert_eq!(skills_dir_name(".claude"), "skills");
+        assert!(is_user_only_provider("workspace"));
+        assert!(!is_user_only_provider(".claude"));
+
+        // Project scope has no Muse candidates at all: returning the
+        // global dir there made a global install hide a missing project
+        // install. An inferred scope from a project root is empty too,
+        // while one rooted at the home dir still sees the global dir.
+        assert!(sys.provider_skills_dir_candidates("/some/project", "workspace", Some(Scope::Project)).is_empty());
+        assert!(sys.provider_skills_dir_candidates("/some/project", "workspace", None).is_empty());
+        assert_eq!(
+            sys.provider_skills_dir_candidates(&home, "workspace", None),
+            vec![jsp::join(&[home, "workspace", "custom-skills"])]
+        );
     }
 
     #[test]

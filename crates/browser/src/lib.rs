@@ -11,9 +11,15 @@
 //! WASM-BUNDLE.md in the detector repo).
 //!
 //! Wired into `impeccable detect` through [`impeccable_detect::UrlEngine`]:
-//! a single URL uses `detect_url` (`waitUntil: 'networkidle0'`, `settleMs:
-//! 0`); several URLs share one browser through [`SharedBrowser`]
-//! (`createBrowserDetector()`: `waitUntil: 'load'`, `settleMs: 100`).
+//! a single URL uses `detect_url` (`waitUntil: 'domcontentloaded'`,
+//! `settleMs: 0`); several URLs share one browser through [`SharedBrowser`]
+//! (`createBrowserDetector()`: `waitUntil: 'domcontentloaded'`, `settleMs:
+//! 100`). Both entry points start detection as soon as the document is
+//! parsed (issue #1745): `goto` returns at DOMContentLoaded instead of
+//! waiting for the network to go idle or for the load event, so findings can
+//! reflect the page before late assets finish loading. The settle delays
+//! stay as they were (0 and 100 ms), and a document that never becomes
+//! ready still ends at the 30-second navigation deadline.
 //!
 //! Before any rule runs, the loaded page is classified ([`validity`]): a bot
 //! challenge, an HTTP error page, or a page that is only a consent wall is
@@ -34,13 +40,20 @@
 //! passes over a recorded capture with no browser, so a rule change can be
 //! measured against saved pages.
 
+pub mod acquire;
+pub mod instruments;
+pub mod motion;
 pub mod attach;
 pub mod cdp;
 pub mod consent;
+mod launch_gate;
 pub mod overlays;
+mod reaper;
 pub mod response_capture;
 pub mod html_snapshot;
+pub mod hover_shift;
 pub mod discovery;
+pub mod element_measure;
 pub mod fullpage;
 pub mod screenshot_contrast;
 pub mod snapshot_engine;
@@ -51,7 +64,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use impeccable_core::browser::driver::{collect_browser_findings, serialize_findings};
-use impeccable_core::browser::dom::{Dom, ElId};
+use impeccable_core::browser::dom::{query_all_deep, query_one_deep, Dom, ElId};
 use impeccable_core::browser::page_checks::measure_hidden_text_dom;
 use impeccable_core::browser::snapshot::{Facts, SnapshotDom};
 use impeccable_core::checks::measures::{check_content_hidden_at_rest, ContentHiddenInput};
@@ -106,10 +119,25 @@ impl BrowserEngine {
             == Some("true")
     }
 
-    /// `launchBrowser()`: discover, then launch headless.
+    fn no_sandbox_for_target(&self, target_url: Option<&str>) -> bool {
+        acquire::allow_no_sandbox_for_target(
+            self.dangerous_no_sandbox(),
+            discovery::in_macos_seatbelt(),
+            target_url,
+        )
+    }
+
+    /// `launchBrowser()`: discover, then launch headless (no target URL -> fail closed on Seatbelt fallback).
     pub fn launch(&self) -> Result<Browser, EngineError> {
+        self.launch_for_target(None)
+    }
+
+    /// Discover and launch headless for `target_url`, permitting the macOS
+    /// Seatbelt nested-sandbox fallback strictly for local `file://` and
+    /// loopback targets.
+    pub fn launch_for_target(&self, target_url: Option<&str>) -> Result<Browser, EngineError> {
         let exe = discovery::find_browser(&self.env).map_err(EngineError::new)?;
-        Browser::launch(&exe, &self.launch_args(), self.dangerous_no_sandbox())
+        Browser::launch(&exe, &self.launch_args(), self.no_sandbox_for_target(target_url))
             .map_err(|e| EngineError::new(e.message))
     }
 }
@@ -120,7 +148,7 @@ impl UrlEngine for BrowserEngine {
     }
 
     fn detect_url_scan(&self, url: &str, options: &ScanOptions) -> Result<UrlScan, EngineError> {
-        detect_url_impl(self, url, options, "networkidle0", 0, None)
+        detect_url_impl(self, url, options, "domcontentloaded", 0, None)
     }
 
     fn detect_cdp_scan(
@@ -132,10 +160,30 @@ impl UrlEngine for BrowserEngine {
         attach::detect_cdp(endpoint, target, options)
     }
 
+    fn measure_element_url(
+        &self,
+        url: &str,
+        selector: &str,
+        options: &ScanOptions,
+    ) -> Result<impeccable_detect::element_measure::ElementMeasure, EngineError> {
+        element_measure::measure_element_url(self, url, selector, options)
+    }
+
+    fn measure_element_cdp(
+        &self,
+        endpoint: &impeccable_detect::cdp_endpoint::CdpEndpoint,
+        target: Option<&str>,
+        selector: &str,
+        options: &ScanOptions,
+    ) -> Result<impeccable_detect::element_measure::ElementMeasure, EngineError> {
+        element_measure::measure_element_cdp(endpoint, target, selector, options)
+    }
+
     fn open_shared(&self) -> Option<Box<dyn SharedBrowser + '_>> {
         Some(Box::new(SharedBrowserHandle {
             engine: self,
             browser: RefCell::new(None),
+            browser_no_sandbox: std::cell::Cell::new(false),
             launch_error: RefCell::new(None),
         }))
     }
@@ -149,6 +197,7 @@ impl UrlEngine for BrowserEngine {
 pub struct SharedBrowserHandle<'a> {
     engine: &'a BrowserEngine,
     browser: RefCell<Option<Browser>>,
+    browser_no_sandbox: std::cell::Cell<bool>,
     launch_error: RefCell<Option<String>>,
 }
 
@@ -161,11 +210,28 @@ impl SharedBrowser for SharedBrowserHandle<'_> {
         if let Some(msg) = self.launch_error.borrow().as_ref() {
             return Err(EngineError::new(msg.clone()));
         }
+        let (clean_url, _) = split_scan_url(url);
+        let want_no_sandbox = self.engine.no_sandbox_for_target(Some(clean_url.as_str()));
+        // Never reuse a `--no-sandbox` browser launched for a local target to
+        // scan a non-local URL: close it and launch a sandboxed browser instead.
+        if self.browser.borrow().is_some() && self.browser_no_sandbox.get() && !want_no_sandbox {
+            if let Some(b) = self.browser.borrow_mut().take() {
+                b.close();
+            }
+            self.browser_no_sandbox.set(false);
+        }
         if self.browser.borrow().is_none() {
-            match self.engine.launch() {
-                Ok(b) => *self.browser.borrow_mut() = Some(b),
+            match self.engine.launch_for_target(Some(clean_url.as_str())) {
+                Ok(b) => {
+                    *self.browser.borrow_mut() = Some(b);
+                    self.browser_no_sandbox.set(want_no_sandbox);
+                }
                 Err(e) => {
-                    *self.launch_error.borrow_mut() = Some(e.message.clone());
+                    // Don't poison subsequent local targets if a non-local URL failed
+                    // to launch a sandboxed browser inside macOS Seatbelt.
+                    if want_no_sandbox || !discovery::in_macos_seatbelt() {
+                        *self.launch_error.borrow_mut() = Some(e.message.clone());
+                    }
                     return Err(e);
                 }
             }
@@ -174,13 +240,14 @@ impl SharedBrowser for SharedBrowserHandle<'_> {
         let Some(browser) = guard.as_mut() else {
             return Err(EngineError::new(discovery::NOT_FOUND_MESSAGE));
         };
-        detect_url_impl(self.engine, url, options, "load", 100, Some(browser))
+        detect_url_impl(self.engine, url, options, "domcontentloaded", 100, Some(browser))
     }
 
     fn close(&self) {
         if let Some(b) = self.browser.borrow_mut().take() {
             b.close();
         }
+        self.browser_no_sandbox.set(false);
     }
 
     fn ensure_launched(&self) -> Result<(), EngineError> {
@@ -190,9 +257,22 @@ impl SharedBrowser for SharedBrowserHandle<'_> {
         if self.browser.borrow().is_some() {
             return Ok(());
         }
-        match self.engine.launch() {
+        // Inside macOS Seatbelt, `--no-sandbox` depends on whether each target
+        // URL is strictly local; validate browser discovery eagerly here and
+        // defer the actual launch until `detect_url_scan` has the first URL.
+        if discovery::in_macos_seatbelt() && !self.engine.dangerous_no_sandbox() {
+            return discovery::find_browser(&self.engine.env)
+                .map(|_| ())
+                .map_err(|msg| {
+                    *self.launch_error.borrow_mut() = Some(msg.clone());
+                    EngineError::new(msg)
+                });
+        }
+        let want_no_sandbox = self.engine.no_sandbox_for_target(None);
+        match self.engine.launch_for_target(None) {
             Ok(b) => {
                 *self.browser.borrow_mut() = Some(b);
+                self.browser_no_sandbox.set(want_no_sandbox);
                 Ok(())
             }
             Err(e) => {
@@ -291,6 +371,9 @@ pub mod origin {
     /// verdict and which, where they do not, stand as advisory or, if they
     /// measured nothing, drop. Recorded, not replayable.
     pub const VISUAL_CONTRAST: &str = "visual-contrast";
+    /// `hover-layout-shift`, read live with forced `:hover` and `:focus`
+    /// states ([`crate::hover_shift`]). Recorded, not replayable.
+    pub const HOVER_SHIFT: &str = "hover-shift";
 }
 
 /// A pre-registry finding as `detectUrl` accumulates them.
@@ -382,7 +465,11 @@ pub struct Evidence {
     /// `{ scan: [x, y, width, height], measured: [x, y, width, height] }`,
     /// document coordinates. [`Evidence::element_rects`] keeps the measured
     /// rect, which matches the screenshot; the element there is the scan's,
-    /// not the state it was scored in.
+    /// not the state it was scored in. A selector whose element moved more
+    /// than half its own size while the screenshot was taken also carries
+    /// `afterShot: [x, y, width, height]`, its rect measured right after it
+    /// (see [`note_motion_during_shot`]): the crop at the measured rect may
+    /// show what replaced it.
     pub element_drift: Map<String, Value>,
     /// Parallel to the findings: for a page-level finding (on `body` or
     /// `html`) whose declaration a painted element carries (a radial-gradient
@@ -569,7 +656,11 @@ fn detect_url_impl(
             .map_err(EngineError::new)?;
             step(profile, "setup", "read-browser-script", url, || ());
             let launched = step(profile, "load", "launch-browser", url, || {
-                Browser::launch(&exe, &engine.launch_args(), engine.dangerous_no_sandbox())
+                Browser::launch(
+                    &exe,
+                    &engine.launch_args(),
+                    engine.no_sandbox_for_target(Some(url)),
+                )
             })
             .map_err(cdp_err)?;
             owned.insert(launched)
@@ -725,11 +816,12 @@ pub fn replay_url_scan(
     reveal: Option<(&str, &Facts)>,
     options: &ScanOptions,
 ) -> Result<ReplayOutcome, EngineError> {
-    let config = snapshot_engine::browser_config(
+    let mut config = snapshot_engine::browser_config(
         serialize_design_system_for_browser(options.design_system.as_deref()),
         options.rule_pack,
         &options.unreported_rules,
     );
+    config.page_url = Some(url.to_string());
     let (snapshot, facts) = reveal.unwrap_or((scan_snapshot, scan_facts));
     let dom = snapshot_engine::parse_snapshot(snapshot).map_err(cdp_err)?;
     dom.add_facts(facts);
@@ -1155,7 +1247,8 @@ fn scan_page_inner(
     overlays: &mut OverlayReport,
 ) -> Result<Vec<RawResult>, EngineError> {
     step(profile, "load", "set-viewport", url, || {
-        page.set_viewport(viewport)
+        // Render the light scheme whatever the host prefers (#1620).
+        page.set_viewport(viewport).and_then(|()| page.set_emulated_media(&[("prefers-color-scheme", "light")]))
     })
     .map_err(cdp_err)?;
     // JS `await applyOriginScopedAuth(page, url, credentials)` (issue #657).
@@ -1237,11 +1330,12 @@ fn scan_loaded(
     })
     .map_err(cdp_err)?;
 
-    let config = snapshot_engine::browser_config(
+    let mut config = snapshot_engine::browser_config(
         serialize_design_system_for_browser(options.design_system.as_deref()),
         options.rule_pack,
         &options.unreported_rules,
     );
+    config.page_url = Some(url.to_string());
 
     // Reveal sweep before anything is measured: scroll the page top to bottom
     // and back, so scroll-reveal content is at the opacity a visitor sees it at
@@ -1295,6 +1389,9 @@ fn scan_loaded(
     // the in-page bundle's `impeccableDetect({ serialize: true })` produced; the
     // group selectors feed the visual pass below.
     let mut serialized_groups: Vec<Value> = Vec::new();
+    // Copies whose verdict a counted finding speaks for (` (and N more)`):
+    // the visual pass treats them as reported.
+    let mut collapsed_selectors: Vec<String> = Vec::new();
     let mut results = step_findings(profile, "scan", "browser-scan", url, || {
         let facts = evidence.as_mut().map(|(ev, _)| &mut ev.scan_facts);
         // Which verdicts the element pass hands to the pixels is decided here,
@@ -1315,6 +1412,11 @@ fn scan_loaded(
             .as_array()
             .cloned()
             .unwrap_or_default();
+        collapsed_selectors = collected
+            .collapsed
+            .iter()
+            .map(|el| impeccable_core::browser::driver::generate_selector(&base, *el))
+            .collect();
         let mut results = results_from_groups(&serialized_groups);
         hand_over(&mut results, &handed);
         // One serialized group per finding group, one result per finding, in
@@ -1432,7 +1534,7 @@ fn scan_loaded(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
     let (mut visual, superseded, stalled) =
-        run_visual_contrast_fallback(page, &analyses, &serialized_groups, viewport, profile, url, pixels_off)?;
+        run_visual_contrast_fallback(page, &analyses, &serialized_groups, &collapsed_selectors, viewport, profile, url, pixels_off)?;
     if pixels_off {
         notes.push(format!(
             "Capture note: {url} was hidden (minimized, or a background tab or window), so the pixel pass read nothing there. Bring it on screen, focused or not, and scan again for those contrast verdicts."
@@ -1454,6 +1556,16 @@ fn scan_loaded(
         }
     }
     results.extend(visual);
+
+    // hover-layout-shift: forced :hover and :focus on the live page, after
+    // every pass that reads the page at rest. A rule the CLI will not report
+    // costs nothing.
+    if !options.unreported_rules.iter().any(|r| r == hover_shift::RULE) {
+        let shifted = step_findings(profile, "scan", hover_shift::RULE, url, || {
+            Ok::<_, EngineError>(hover_shift_results(page, &base, url, notes))
+        })?;
+        results.extend(shifted);
+    }
 
     if let Some((ev, request)) = evidence {
         // And once more before the screenshot, so the crops match the capture.
@@ -1494,6 +1606,34 @@ fn scan_loaded(
         }
     }
     Ok(results)
+}
+
+/// The `hover-layout-shift` pass ([`hover_shift::run`]) as results, with a
+/// note when it did not reach every control or could not run at all.
+fn hover_shift_results(page: &mut Page<'_>, base: &SnapshotDom, url: &str, notes: &mut Vec<String>) -> Vec<RawResult> {
+    match hover_shift::run(page, base) {
+        Ok(report) => {
+            notes.extend(report.coverage_note(url));
+            report
+                .findings
+                .into_iter()
+                .filter(|f| !f.el.is_some_and(|el| impeccable_core::browser::driver::scoped_ignore_active(base, el, hover_shift::RULE)))
+                .map(|f| RawResult {
+                    selector: Some(f.selector),
+                    scan_el: f.el,
+                    ..RawResult::new(origin::HOVER_SHIFT, hover_shift::RULE.to_string(), f.snippet)
+                })
+                .collect()
+        }
+        Err(e) => {
+            notes.push(format!(
+                "Capture note: {} could not hover and focus the controls on {url} ({}), so layout that moves in those states was not checked.",
+                hover_shift::RULE,
+                e.message
+            ));
+            Vec::new()
+        }
+    }
 }
 
 /// The visual-contrast pass's candidates per scan: text whose reasons say
@@ -1599,7 +1739,7 @@ fn tag_widget_vendor(dom: &SnapshotDom, r: &mut RawResult) {
         return;
     }
     let Some(selector) = r.selector.as_deref() else { return };
-    let Ok(Some(el)) = dom.query_one(None, selector) else { return };
+    let Ok(Some(el)) = query_one_deep(dom, selector) else { return };
     if let Some(vendor) = impeccable_core::third_party::widget_vendor(dom, el) {
         r.snippet = impeccable_core::third_party::tag_detail(&r.snippet, vendor);
         r.third_party = Some(vendor.to_string());
@@ -1630,7 +1770,7 @@ fn scan_identities(dom: &SnapshotDom, results: &[RawResult]) -> Map<String, Valu
             continue;
         }
         let Some(el) = r.scan_el else { continue };
-        let Ok(matches) = dom.query_all(None, selector) else { continue };
+        let Ok(matches) = query_all_deep(dom, selector) else { continue };
         if matches.len() < 2 {
             continue;
         }
@@ -1643,7 +1783,7 @@ fn scan_identities(dom: &SnapshotDom, results: &[RawResult]) -> Map<String, Valu
 
 /// The one element `selector` matches in `dom`, if it matches exactly one.
 fn sole_match(dom: &SnapshotDom, selector: &str) -> Option<ElId> {
-    match dom.query_all(None, selector).ok()?.as_slice() {
+    match query_all_deep(dom, selector).ok()?.as_slice() {
         [el] => Some(*el),
         _ => None,
     }
@@ -1685,7 +1825,7 @@ fn visual_scan_element(dom: &SnapshotDom, selector: &str, analyses: &[Value]) ->
     if !selector.contains('#') {
         return None;
     }
-    let matches = dom.query_all(None, selector).ok()?;
+    let matches = query_all_deep(dom, selector).ok()?;
     if matches.len() < 2 {
         return matches.first().copied();
     }
@@ -1827,6 +1967,7 @@ fn capture_post_scan(
     }
     match fullpage::capture_full_page(page, request.max_screenshot_height, request.jpeg_quality) {
         Ok(shot) => {
+            note_motion_during_shot(page, ev, identities, nodes);
             ev.element_shots = fullpage::capture_element_shots(
                 page,
                 &ev.element_rects,
@@ -1920,6 +2061,89 @@ fn remeasure_drifted(
     }
 }
 
+/// Least distance, in CSS px, a flagged element must move between the
+/// measure before the screenshot and the one after it for
+/// [`note_motion_during_shot`] to record it, beside half its own size.
+pub const SHOT_MOTION_MIN_PX: f64 = 16.0;
+
+/// Measure every flagged selector that has a rect again right after the
+/// screenshot. One that moved more than half its own width or height (and at
+/// least [`SHOT_MOTION_MIN_PX`]) since the measure before it was in motion
+/// while the screenshot was taken (a carousel that advanced one slide, a
+/// layout that shifted), so the crop at its rect may show what replaced it.
+/// It is recorded in [`Evidence::element_drift`] with `afterShot`, its rect
+/// after the screenshot, beside `scan` and `measured` (an entry already
+/// there keeps its own; a fresh one has both at the measured rect, since it
+/// did not drift for good);
+/// [`Evidence::element_rects`] keeps the rect the screenshot was cut by.
+/// Best-effort: a failed measure records nothing.
+fn note_motion_during_shot(
+    page: &mut Page<'_>,
+    ev: &mut Evidence,
+    identities: &Map<String, Value>,
+    nodes: &Map<String, Value>,
+) {
+    let selectors: Vec<&String> = ev.element_rects.keys().collect();
+    if selectors.is_empty() {
+        return;
+    }
+    let expr = format!(
+        r#"(() => {{
+  const resolve = {resolve};
+  const identities = {ids};
+  const nodes = {nodes};
+  const rects = {{}};
+  for (const s of {sels}) {{
+    try {{
+      const n = nodes[s];
+      const el = resolve(s, identities[s], n ? n[0] : null);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      rects[s] = [r.x + window.scrollX, r.y + window.scrollY, r.width, r.height];
+    }} catch (e) {{}}
+  }}
+  return rects;
+}})()"#,
+        resolve = fullpage::RESOLVE_FLAGGED_JS,
+        ids = Value::Object(identities.clone()),
+        nodes = Value::Object(nodes.clone()),
+        sels = json!(selectors),
+    );
+    let Ok(Value::Object(after)) = page.evaluate_value(&expr) else { return };
+    let rect = |v: &Value| -> Option<[f64; 4]> {
+        let a = v.as_array()?;
+        let n = |i: usize| a.get(i).and_then(Value::as_f64).filter(|x| x.is_finite());
+        Some([n(0)?, n(1)?, n(2)?, n(3)?])
+    };
+    for (selector, now) in after {
+        let (Some(before), Some(now_rect)) = (ev.element_rects.get(&selector).and_then(rect), rect(&now)) else {
+            continue;
+        };
+        if !moved_during_shot(&before, &now_rect) {
+            continue;
+        }
+        // A fresh entry did not drift for good: `scan` is the measured rect,
+        // so a reader sees motion during the shot only, not a small move
+        // before it (a carousel mid-transition at the scan).
+        let entry = ev
+            .element_drift
+            .entry(selector.clone())
+            .or_insert_with(|| json!({ "scan": before, "measured": before }));
+        if let Value::Object(m) = entry {
+            m.insert("afterShot".to_string(), now);
+        }
+    }
+}
+
+/// Whether a rect measured after the screenshot sits more than half the
+/// element's own width or height (and at least [`SHOT_MOTION_MIN_PX`]) from
+/// the one measured before it.
+fn moved_during_shot(before: &[f64; 4], after: &[f64; 4]) -> bool {
+    let dx = (after[0] - before[0]).abs();
+    let dy = (after[1] - before[1]).abs();
+    dx > (before[2] / 2.0).max(SHOT_MOTION_MIN_PX) || dy > (before[3] / 2.0).max(SHOT_MOTION_MIN_PX)
+}
+
 /// Run the consent hide step ([`consent::hide_js`]) and fold what it hid into
 /// `report`. Idempotent; each run also catches a banner injected since the
 /// last. Best-effort: a failed evaluation hides nothing and is not an error.
@@ -1977,7 +2201,7 @@ fn wait_for_preloaders(page: &mut Page<'_>) -> u64 {
 /// The `measureContentHiddenAfterReveal` reveal sweep: scroll the page top to
 /// bottom (revealing lazy / on-scroll content), then back to the top and
 /// settle. The hidden-text measure then runs natively over a fresh capture.
-fn reveal_sweep(page: &mut Page<'_>) -> Result<(), CdpError> {
+pub(crate) fn reveal_sweep(page: &mut Page<'_>) -> Result<(), CdpError> {
     page.evaluate_value(
         r#"(async () => {
     const step = Math.max(200, Math.floor(window.innerHeight * 0.7));
@@ -2036,7 +2260,7 @@ fn repeated_match(dom: &dyn Dom, selector: &str, el: ElId) -> Option<Value> {
     if !selector.contains('#') {
         return None;
     }
-    let matches = dom.query_all(None, selector).ok()?;
+    let matches = query_all_deep(dom, selector).ok()?;
     if matches.len() < 2 {
         return None;
     }
@@ -2097,6 +2321,7 @@ fn run_visual_contrast_fallback(
     page: &mut Page<'_>,
     browser_analyses: &[Value],
     serialized_groups: &[Value],
+    collapsed_selectors: &[String],
     viewport: Viewport,
     profile: Option<&DetectorProfile>,
     target: &str,
@@ -2111,7 +2336,7 @@ fn run_visual_contrast_fallback(
         .filter_map(CandidateKey::of)
         .collect();
     let is_routed = |v: &Value| routed.iter().any(|k| k.names_value(v));
-    let existing_low_contrast: Vec<String> = serialized_groups
+    let mut existing_low_contrast: Vec<String> = serialized_groups
         .iter()
         .filter(|g| {
             g.get("findings")
@@ -2126,6 +2351,13 @@ fn run_visual_contrast_fallback(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
+    // A copy a counted finding speaks for is reported there: the analyses
+    // and the pixel reads neither report it again nor spend a slot on it.
+    for s in collapsed_selectors {
+        if !existing_low_contrast.contains(s) {
+            existing_low_contrast.push(s.clone());
+        }
+    }
 
     let (mut findings, mut superseded) =
         analysis_findings(browser_analyses, &existing_low_contrast, &routed);
@@ -2298,6 +2530,20 @@ fn truthy(v: Option<&Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_during_the_shot_is_more_than_half_the_box_and_16px() {
+        // gseek.kr (corpus run 1010): a 67x26 badge on a swiper slide that
+        // advanced one 288px slide between the measure and the screenshot.
+        assert!(moved_during_shot(&[648.0, 2184.0, 67.0, 26.0], &[360.0, 2184.0, 67.0, 26.0]));
+        // A layout shift below a lazy image.
+        assert!(moved_during_shot(&[40.0, 900.0, 600.0, 40.0], &[40.0, 1140.0, 600.0, 40.0]));
+        // Subpixel settling, a nudge within half the box, and a small box
+        // moving under 16px stay quiet.
+        assert!(!moved_during_shot(&[40.0, 900.0, 600.0, 40.0], &[40.5, 900.5, 600.0, 40.0]));
+        assert!(!moved_during_shot(&[40.0, 900.0, 600.0, 40.0], &[200.0, 915.0, 600.0, 40.0]));
+        assert!(!moved_during_shot(&[40.0, 900.0, 8.0, 8.0], &[52.0, 900.0, 8.0, 8.0]));
+    }
 
     #[test]
     fn only_a_screenshot_timeout_is_a_stall() {

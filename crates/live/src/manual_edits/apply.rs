@@ -229,7 +229,7 @@ fn compact_nearby(items: Option<&Value>) -> Value {
     )
 }
 
-fn compact_op(op: &Value) -> Value {
+fn compact_op(op: &Value, cwd: &str, root: Option<&std::path::Path>) -> Value {
     let mut m = Map::new();
     let copy = |m: &mut Map<String, Value>, k: &str| {
         if let Some(v) = op.get(k) {
@@ -253,12 +253,12 @@ fn compact_op(op: &Value) -> Value {
     if op.get("deleted") == Some(&Value::Bool(true)) {
         m.insert("deleted".into(), json!(true));
     }
+    if op.get("removeElement") == Some(&Value::Bool(true)) {
+        m.insert("removeElement".into(), json!(true));
+    }
     m.insert(
         "sourceHint".into(),
-        match op.get("sourceHint") {
-            Some(v) if truthy(Some(v)) => v.clone(),
-            _ => Value::Null,
-        },
+        crate::manual_edits::evidence::sanitize_project_source_hint(op.get("sourceHint"), cwd, root),
     );
     m.insert("leaf".into(), compact_context(op.get("leaf")));
     m.insert(
@@ -275,7 +275,7 @@ fn compact_op(op: &Value) -> Value {
     Value::Object(m)
 }
 
-fn compact_entry(entry: &Value) -> Value {
+fn compact_entry(entry: &Value, cwd: &str, root: Option<&std::path::Path>) -> Value {
     let mut m = Map::new();
     if let Some(v) = entry.get("id") {
         m.insert("id".into(), v.clone());
@@ -293,7 +293,12 @@ fn compact_entry(entry: &Value) -> Value {
     m.insert("element".into(), compact_context(entry.get("element")));
     m.insert(
         "ops".into(),
-        Value::Array(arr(entry.get("ops")).iter().map(compact_op).collect()),
+        Value::Array(
+            arr(entry.get("ops"))
+                .iter()
+                .map(|op| compact_op(op, cwd, root))
+                .collect(),
+        ),
     );
     Value::Object(m)
 }
@@ -411,7 +416,11 @@ pub fn compact_manual_apply_candidates(candidates: Option<&Value>, cwd: &str) ->
 
 /// JS: compactManualApplyBatch(batch, cwd)
 pub fn compact_manual_apply_batch(batch: &Value, cwd: &str) -> Value {
-    let entries: Vec<Value> = entries_of(batch).iter().map(compact_entry).collect();
+    let root = std::fs::canonicalize(cwd).ok();
+    let entries: Vec<Value> = entries_of(batch)
+        .iter()
+        .map(|entry| compact_entry(entry, cwd, root.as_deref()))
+        .collect();
     let candidates = compact_manual_apply_candidates(batch.get("candidates"), cwd);
     let mut m = Map::new();
     if let Some(v) = batch.get("version") {
@@ -1826,6 +1835,39 @@ pub fn rollback_transaction(
         st.record_manual_edit_activity("manual_edit_transaction_rolled_back", a);
     }
     result
+}
+
+/// Whether an Apply still owns this page's staged edits: a commit that has
+/// started and not yet finished, a queued or leased `manual_edit_apply`
+/// event, a deferred reply the agent has not sent, or a transaction on disk
+/// that has not been resolved. A discard that bypasses rollback must refuse
+/// while any of these is true.
+pub fn apply_in_flight(st: &crate::server_state::ServerState, page_url: &str) -> bool {
+    let for_page = |event: &Map<String, Value>| -> bool {
+        event.get("type").and_then(|t| t.as_str()) == Some("manual_edit_apply")
+            && event
+                .get("pageUrl")
+                .and_then(|p| p.as_str())
+                .map(|p| p == page_url)
+                .unwrap_or(true)
+    };
+    if st.commit_in_progress_for(page_url) {
+        return true;
+    }
+    if st.pending_events.iter().any(|p| for_page(&p.event)) {
+        return true;
+    }
+    if st.pending_apply_deferreds.iter().any(|(_, d)| for_page(&d.event)) {
+        return true;
+    }
+    match read_manual_apply_transaction(&st.cwd, &st.env) {
+        Some(tx) => tx
+            .get("pageUrl")
+            .and_then(|p| p.as_str())
+            .map(|p| p == page_url)
+            .unwrap_or(true),
+        None => false,
+    }
 }
 
 /// `Date.now()`-stamped id helper re-export for the routes.

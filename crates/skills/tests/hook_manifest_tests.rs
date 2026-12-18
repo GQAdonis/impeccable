@@ -99,12 +99,27 @@ fn windows_form_keeps_double_quoted_absolute_path() {
     let out = rewrite_hook_commands_for_platform(&claude_bundle_manifest(), ".claude", root, true, true);
     for c in commands(&out) {
         let p = skill_launcher(root, ".claude");
-        // The Windows form is the JSON-quoted path, so a host path's
-        // backslashes arrive escaped inside the command string.
-        let q = serde_json::to_string(&p).unwrap();
+        // The Windows form is the double-quoted path with `/` separators,
+        // since Claude Code runs hooks through Git Bash (#1462).
+        let q = serde_json::to_string(&p.replace('\\', "/")).unwrap();
         assert_eq!(c, format!("command=[ ! -f {q} ] || {q} hook"));
         assert!(!c.contains(&format!("'{p}")));
     }
+}
+
+#[test]
+fn windows_claude_command_uses_forward_slashes() {
+    let out = rewrite_hook_commands_for_platform(&claude_bundle_manifest(), ".claude", r"C:\Users\a b", true, true);
+    for c in commands(&out) {
+        assert_eq!(
+            c,
+            r#"command=[ ! -f "C:/Users/a b/.claude/skills/impeccable/scripts/impeccable" ] || "C:/Users/a b/.claude/skills/impeccable/scripts/impeccable" hook"#
+        );
+        assert!(!c.contains('\\'), "{c}");
+    }
+    // The project-relative form is unchanged on Windows.
+    let rel = rewrite_hook_commands_for_platform(&claude_bundle_manifest(), ".claude", "/proj", false, true);
+    assert_eq!(commands(&rel), commands(&rewrite_hook_commands_for_platform(&claude_bundle_manifest(), ".claude", "/proj", false, false)));
 }
 
 #[test]
@@ -181,7 +196,7 @@ fn install_from_an_older_bundle_never_runs_the_post_edit_verb_before_the_edit() 
     }] } }).to_string());
     let sys = sys_with_home("/nonexistent-home");
 
-    copy_provider_hooks(&sys, &bundle, &project, &[".cursor"], false, None, None).unwrap();
+    copy_provider_hooks(&sys, &bundle, &project, &[".cursor"], false, None, None, None).unwrap();
 
     let after: Value = serde_json::from_str(&read(&jsp::join(&[&project, ".cursor", "hooks.json"]))).unwrap();
     assert_eq!(after, json!({ "version": 1, "hooks": {
@@ -218,51 +233,118 @@ fn github_project_manifest_stays_portable_and_global_install_uses_home() {
 }
 
 #[test]
-fn grok_manifest_is_rewritten() {
-    // .grok is rewritten like the other command-hook providers (upstream
-    // 49571365, #642): a global install must not leave the bundled
-    // project-relative path behind.
-    let grok = json!({ "hooks": { "PostToolUse": [{ "matcher": "Edit|Write|MultiEdit", "hooks": [{ "type": "command", "command": "node \".grok/skills/impeccable/scripts/hook.mjs\"" }] }] } });
-    let rel = rewrite_hook_commands_for_platform(&grok, ".grok", "/proj", false, false);
-    assert_eq!(
-        rel["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
-        "[ ! -f \".grok/skills/impeccable/scripts/impeccable\" ] || \".grok/skills/impeccable/scripts/impeccable\" hook"
+fn prune_retired_grok_install_removes_impeccable_files_and_keeps_user_files() {
+    let dir = tmp_dir("retired-grok-prune");
+    let root = dir.to_string_lossy().into_owned();
+    write(&jsp::join(&[&root, ".grok", "skills", "impeccable", "SKILL.md"]), "# impeccable\n");
+    write(
+        &jsp::join(&[&root, ".grok", "skills", "audit", "SKILL.md"]),
+        "---\nname: audit\n---\n\n<!-- impeccable-pinned-skill -->\n",
     );
-    let abs = rewrite_hook_commands_for_platform(&grok, ".grok", "/home/u", true, false);
-    let p = skill_launcher("/home/u", ".grok");
-    assert_eq!(
-        abs["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
-        serde_json::Value::String(format!("[ ! -f '{p}' ] || '{p}' hook"))
+    write(&jsp::join(&[&root, ".grok", "skills", "other-skill", "SKILL.md"]), "# user skill\n");
+    write(&jsp::join(&[&root, ".grok", "agents", "impeccable-finish-reviewer.md"]), "# reviewer\n");
+    write(&jsp::join(&[&root, ".grok", "agents", "custom-agent.md"]), "# mine\n");
+    let hook_file = jsp::join(&[&root, ".grok", "hooks", "impeccable.json"]);
+    write(
+        &hook_file,
+        &json!({ "hooks": { "PostToolUse": [{ "matcher": "Edit", "hooks": [{ "type": "command", "command": "\".grok/skills/impeccable/scripts/impeccable\" hook" }] }] } }).to_string(),
     );
-    // Grok is not Codex: no commandWindows sibling is added.
-    assert!(rel["hooks"]["PostToolUse"][0]["hooks"][0].get("commandWindows").is_none());
-    // Grok has no per-OS field and runs `command` in the session shell
-    // (PowerShell by default on Windows), so a Windows install writes the
-    // `cmd /c` form into `command` itself (#859).
-    let win_rel = rewrite_hook_commands_for_platform(&grok, ".grok", "/proj", false, true);
-    assert_eq!(
-        win_rel["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
-        r#"cmd /c if exist ".grok\skills\impeccable\scripts\impeccable.cmd" ".grok\skills\impeccable\scripts\impeccable.cmd" hook"#
-    );
-    assert!(win_rel["hooks"]["PostToolUse"][0]["hooks"][0].get("commandWindows").is_none());
-    assert!(value_has_impeccable_hook_marker(&win_rel));
-    let win_abs = rewrite_hook_commands_for_platform(&grok, ".grok", "/home/u", true, true);
-    let w = format!("{}.cmd", p.replace('/', "\\"));
-    assert_eq!(
-        win_abs["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
-        serde_json::Value::String(format!("cmd /c if exist \"{w}\" \"{w}\" hook"))
-    );
+
+    assert!(prune_retired_grok_install(&root).unwrap());
+    assert!(!exists(&jsp::join(&[&root, ".grok", "skills", "impeccable"])));
+    assert!(!exists(&jsp::join(&[&root, ".grok", "skills", "audit"])));
+    assert!(exists(&jsp::join(&[&root, ".grok", "skills", "other-skill", "SKILL.md"])));
+    assert!(!exists(&jsp::join(&[&root, ".grok", "agents", "impeccable-finish-reviewer.md"])));
+    assert!(exists(&jsp::join(&[&root, ".grok", "agents", "custom-agent.md"])));
+    assert!(!exists(&hook_file));
+    assert!(!exists(&jsp::join(&[&root, ".grok", "hooks"])));
+    // Second call is a clean no-op.
+    assert!(!prune_retired_grok_install(&root).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_retired_grok_install_never_follows_symlinked_dirs_outside_root() {
+    use std::os::unix::fs::symlink;
+    let base = tmp_dir("retired-grok-symlink");
+    let other_skills = base.join("other-project/.claude/skills");
+    let other_skill_md = other_skills.join("impeccable/SKILL.md");
+    write(&other_skill_md.to_string_lossy(), "# other project\n");
+
+    let proj = base.join("proj");
+    std::fs::create_dir_all(proj.join(".grok")).unwrap();
+    symlink(&other_skills, proj.join(".grok/skills")).unwrap();
+
+    assert!(!prune_retired_grok_install(&proj.to_string_lossy()).unwrap());
+    assert!(other_skill_md.is_file(), "symlinked .grok/skills must not delete outside project");
+
+    // Also guard against `.grok` itself being a symlink to another directory.
+    let proj2 = base.join("proj2");
+    let external_grok = base.join("external-grok");
+    let ext_skill_md = external_grok.join("skills/impeccable/SKILL.md");
+    write(&ext_skill_md.to_string_lossy(), "# external\n");
+    std::fs::create_dir_all(&proj2).unwrap();
+    symlink(&external_grok, proj2.join(".grok")).unwrap();
+
+    assert!(!prune_retired_grok_install(&proj2.to_string_lossy()).unwrap());
+    assert!(ext_skill_md.is_file(), "symlinked .grok dir must not delete external files");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn antigravity_named_hook_manifest_merges_and_preserves_other_hooks() {
+    let existing = json!({
+        "other-hook": {
+            "PostToolUse": [{ "matcher": "run_command", "hooks": [{ "type": "command", "command": "./lint.sh" }] }]
+        },
+        "impeccable": {
+            "PostToolUse": [{ "matcher": "edit_file", "hooks": [{ "type": "command", "command": "\"../.agent/skills/impeccable/scripts/impeccable\" hook" }] }]
+        }
+    });
+    let fresh = json!({
+        "impeccable": {
+            "PostToolUse": [{ "matcher": "write_file|edit_file", "hooks": [{ "type": "command", "command": "new" }] }],
+            "Stop": [{ "type": "command", "command": "new" }]
+        }
+    });
+    let merged = merge_hook_manifests(&existing, &fresh);
+    assert!(merged.get("hooks").is_none());
+    assert!(merged.get("other-hook").is_some());
+    assert_eq!(merged["impeccable"]["PostToolUse"][0]["hooks"][0]["command"], "new");
+    assert_eq!(merged["impeccable"]["Stop"][0]["command"], "new");
+}
+
+/// Pipes the probe event to a hook shell and returns its exit code. A shell
+/// that kept stdin from the shim would leave it reading forever. The bound only
+/// has to tell that from a slow start: Windows PowerShell has taken over 30 s
+/// to start on a cold runner.
+#[cfg(windows)]
+fn probe_and_wait(mut child: std::process::Child, at: &str) -> Option<i32> {
+    use std::io::Write;
+    let _ = child.stdin.take().unwrap().write_all(b"{\"probe\":1}\n");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("timed out: {at}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// The Windows form only counts if the shells the harnesses hand it to run it
 /// (#848, #859), so spawn it the way they do: PowerShell 5.1 and 7 with
-/// `-Command` (Grok, Codex), Git Bash with MSYS path conversion off (Grok),
+/// `-Command` (Codex), Git Bash with MSYS path conversion off,
 /// and cmd.exe behind Codex's raw `/C "<line>"` fallback. The stub shim saves
 /// the event piped to it and exits 3. It runs only on a Windows host.
 #[cfg(windows)]
 #[test]
 fn windows_form_runs_the_shim_in_each_harness_shell() {
-    use std::io::Write;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -305,58 +387,32 @@ fn windows_form_runs_the_shim_in_each_harness_shell() {
             optional: false,
             exit: Some(3),
         },
-        // `GROK_SHELL=cmd`: Grok passes the line as a plain argument, so its
-        // quotes reach cmd.exe as `\"` and the guard never finds the shim.
-        Shell {
-            name: "cmd (GROK_SHELL=cmd)",
-            spawn: |line| {
-                let mut c = Command::new("cmd");
-                c.args(["/C", line]);
-                c
-            },
-            optional: false,
-            exit: None,
-        },
     ];
 
     // A space in the install root, which the absolute form has to survive.
     let root = std::env::temp_dir().join(format!("imp hook {}", std::process::id()));
-    let scripts = root.join(".grok").join("skills").join("impeccable").join("scripts");
+    let scripts = root.join(".agents").join("skills").join("impeccable").join("scripts");
     let seen = scripts.join("seen-hook.txt");
     std::fs::create_dir_all(&root).unwrap();
-    let bundle = json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "\".grok/skills/impeccable/scripts/impeccable\" hook" }] }] } });
+    let bundle = json!({ "hooks": { "Stop": [{ "type": "command", "command": "\".agents/skills/impeccable/scripts/impeccable\" hook" }] } });
     for present in [false, true] {
         if present {
             std::fs::create_dir_all(&scripts).unwrap();
             std::fs::write(scripts.join("impeccable.cmd"), "@echo off\r\nfindstr \"^\" > \"%~dp0seen-%1.txt\"\r\nexit /b 3\r\n").unwrap();
         }
         for absolute in [false, true] {
-            let out = rewrite_hook_commands_for_platform(&bundle, ".grok", root.to_str().unwrap(), absolute, true);
-            let line = out["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+            let out = rewrite_hook_commands_for_platform(&bundle, ".agents", root.to_str().unwrap(), absolute, true);
+            let line = out["hooks"]["Stop"][0]["commandWindows"].as_str().unwrap();
             for shell in &shells {
                 let _ = std::fs::remove_file(&seen);
                 let at = format!("{} absolute={absolute} present={present}: {line}", shell.name);
                 let spawned = (shell.spawn)(line).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-                let mut child = match spawned {
+                let child = match spawned {
                     Ok(child) => child,
                     Err(_) if shell.optional && std::env::var_os("CI").is_none() => continue,
                     Err(e) => panic!("{at}: {e}"),
                 };
-                let _ = child.stdin.take().unwrap().write_all(b"{\"probe\":1}\n");
-                // A shell that kept stdin from the shim would leave it reading
-                // forever. The bound only has to tell that from a slow start:
-                // Windows PowerShell has taken over 30 s to start on a cold runner.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                let code = loop {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        break status.code();
-                    }
-                    if std::time::Instant::now() > deadline {
-                        let _ = child.kill();
-                        panic!("timed out: {at}");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                };
+                let code = probe_and_wait(child, &at);
                 if present && shell.exit.is_some() {
                     assert_eq!(std::fs::read_to_string(&seen).unwrap_or_default().trim(), "{\"probe\":1}", "{at}");
                     assert_eq!(code, shell.exit, "{at}");
@@ -369,6 +425,90 @@ fn windows_form_runs_the_shim_in_each_harness_shell() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// VS Code Copilot Chat loads `plugin/hooks/hooks.json` and, on Windows, takes
+/// each handler's `windows` string over `command` (#1249). Apply its
+/// `${CLAUDE_PLUGIN_ROOT}` substitution (a plain replace, or a single-quoted path
+/// when the root has a space) and run the tracked line the way each of its
+/// runners does: PowerShell in the Copilot extension's HookExecutor, and
+/// `cmd.exe /c` with escaped arguments in the agent host.
+#[cfg(windows)]
+#[test]
+fn plugin_windows_form_runs_under_vscode_hook_runners() {
+    use std::process::{Command, Stdio};
+
+    fn hook_executor(line: &str) -> Command {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-ExecutionPolicy", "Bypass", "-NoProfile", "-NoLogo", "-Command", line]);
+        c
+    }
+    fn agent_host(line: &str) -> Command {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/c", line]);
+        c
+    }
+    let runners: [(&str, fn(&str) -> Command); 2] = [("HookExecutor", hook_executor), ("agent host", agent_host)];
+
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugin/hooks/hooks.json")).unwrap(),
+    )
+    .unwrap();
+    let template = manifest["hooks"]["Stop"][0]["hooks"][0]["windows"].as_str().unwrap();
+    let token = "${CLAUDE_PLUGIN_ROOT}";
+    // Not temp_dir(): a CI runner's is 8.3-shortened, and VS Code quotes a `~`.
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for dir in ["imp-vscode-", "imp vscode "] {
+        let root = base.join(format!("{dir}{}", std::process::id()));
+        let root_str = root.to_str().unwrap();
+        let quoted = !root_str.chars().all(|c| c.is_ascii_alphanumeric() || "_./\\:-".contains(c));
+        if dir == "imp-vscode-" && quoted {
+            eprintln!("skipping the bare-path case: {root_str} is not space-free");
+            continue;
+        }
+        let line = if !quoted {
+            template.replace(token, root_str)
+        } else {
+            template
+                .split(' ')
+                .map(|word| if word.starts_with(token) { format!("'{}'", word.replace(token, root_str)) } else { word.to_string() })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let scripts = root.join("skills").join("impeccable").join("scripts");
+        let seen = scripts.join("seen-hook.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        for present in [false, true] {
+            if present {
+                std::fs::create_dir_all(&scripts).unwrap();
+                std::fs::write(scripts.join("impeccable.cmd"), "@echo off\r\nfindstr \"^\" > \"%~dp0seen-%1.txt\"\r\nexit /b 0\r\n").unwrap();
+            }
+            for (runner, spawn) in &runners {
+                let _ = std::fs::remove_file(&seen);
+                let at = format!("{runner} present={present}: {line}");
+                let child = spawn(&line)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+                let code = probe_and_wait(child, &at);
+                // cmd.exe does not read single quotes, so a root VS Code has to quote
+                // stays out of this runner's reach: a known gap, not a hang.
+                if quoted && *runner == "agent host" {
+                    assert!(!seen.exists(), "{at}");
+                    continue;
+                }
+                assert_eq!(code, Some(0), "{at}");
+                if present {
+                    assert_eq!(std::fs::read_to_string(&seen).unwrap_or_default().trim(), "{\"probe\":1}", "{at}");
+                } else {
+                    assert!(!seen.exists(), "{at}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[test]
@@ -541,7 +681,7 @@ fn repair_leaves_dirs_without_an_impeccable_marker_alone() {
 
 #[test]
 fn hook_artifacts_map_providers_to_manifest_files() {
-    let dests = expected_hook_dests("/p", &[".claude", ".agents", ".cursor", ".github", ".grok", ".gemini"]);
+    let dests = expected_hook_dests("/p", &[".claude", ".agents", ".cursor", ".github", ".gemini"]);
     // Manifest destinations are joined with the host's path semantics, so the
     // expectations are joined the same way (backslashes on Windows).
     assert_eq!(dests, [
@@ -549,7 +689,6 @@ fn hook_artifacts_map_providers_to_manifest_files() {
         jsp::join(&["/p", ".codex", "hooks.json"]),
         jsp::join(&["/p", ".cursor", "hooks.json"]),
         jsp::join(&["/p", ".github", "hooks", "impeccable.json"]),
-        jsp::join(&["/p", ".grok", "hooks", "impeccable.json"]),
         jsp::join(&["/p", ".gemini", "settings.json"]),
     ]);
     let a = hook_artifacts_for_provider("/b", "/p", ".claude");
@@ -656,6 +795,19 @@ fn gemini_windows_command_is_powershell() {
     assert!(value_has_launcher_hook_marker(&Value::String(cmd)));
 }
 
+/// `hooks on` and a project install write the same Gemini commands
+/// on both platforms (#1307).
+#[test]
+fn hooks_on_gemini_matches_the_project_install() {
+    use impeccable_context::hook_wiring::gemini_manifest_for;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hook-manifests/gemini-settings.json");
+    let bundle: Value = serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+    for win32 in [false, true] {
+        let installed = rewrite_hook_commands_for_platform(&bundle, ".gemini", "/proj", false, win32);
+        assert_eq!(gemini_manifest_for(win32), installed, ".gemini win32={win32}");
+    }
+}
+
 #[test]
 fn gemini_install_merges_into_commented_settings_and_force_never_wipes() {
     let dir = tmp_dir("gemini-jsonc");
@@ -668,7 +820,7 @@ fn gemini_install_merges_into_commented_settings_and_force_never_wipes() {
     let original = "{\n  // pick a model\n  \"model\": {\"name\": \"gemini-3-pro\"},\n  /* MCP */ \"mcpServers\": {\"x\": {\"url\": \"http://a//b\"}}\n}\n";
     write(&settings, original);
     let sys = sys_with_home("/nonexistent-home");
-    copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], false, None, None).unwrap();
+    copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], false, None, None, None).unwrap();
     let merged: Value = serde_json::from_str(&read(&settings)).unwrap();
     assert_eq!(merged["model"]["name"], "gemini-3-pro");
     assert_eq!(merged["mcpServers"]["x"]["url"], "http://a//b");
@@ -677,9 +829,50 @@ fn gemini_install_merges_into_commented_settings_and_force_never_wipes() {
     // Truly malformed: refused without --force, and --force never replaces
     // the user's whole settings file with a hooks-only manifest.
     write(&settings, "{ \"model\": ");
-    assert!(copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], false, None, None).is_err());
-    assert!(copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], true, None, None).is_err());
+    assert!(copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], false, None, None, None).is_err());
+    assert!(copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], true, None, None, None).is_err());
     assert_eq!(read(&settings), "{ \"model\": ");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gemini_settings_handles_empty_whitespace_and_trailing_commas() {
+    let dir = tmp_dir("gemini-empty-trailing-comma");
+    let root = dir.to_string_lossy().into_owned();
+    let bundle = jsp::join(&[&root, "bundle"]);
+    let project = jsp::join(&[&root, "project"]);
+    write(
+        &jsp::join(&[&bundle, ".gemini", "settings.json"]),
+        &json!({"hooks": {"AfterAgent": [{"hooks": [{"type": "command",
+            "command": "[ ! -f \"$GEMINI_PROJECT_DIR/.gemini/skills/impeccable/scripts/impeccable\" ] || \"$GEMINI_PROJECT_DIR/.gemini/skills/impeccable/scripts/impeccable\" hook"}]}]}}).to_string(),
+    );
+    let settings = jsp::join(&[&project, ".gemini", "settings.json"]);
+    let sys = sys_with_home("/nonexistent-home");
+
+    // Empty / whitespace-only settings.json is treated as empty object.
+    write(&settings, "  \n\t\n");
+    copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], false, None, None, None).unwrap();
+    let after_empty: Value = serde_json::from_str(&read(&settings)).unwrap();
+    assert!(after_empty["hooks"]["AfterAgent"].is_array());
+
+    // Comments + trailing commas merge cleanly and keep a .bak copy.
+    let trailing = "{\n  // model config\n  \"model\": {\"name\": \"gemini-3-pro\",},\n}\n";
+    write(&settings, trailing);
+    copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], false, None, None, None).unwrap();
+    let merged: Value = serde_json::from_str(&read(&settings)).unwrap();
+    assert_eq!(merged["model"]["name"], "gemini-3-pro");
+    assert!(merged["hooks"]["AfterAgent"].is_array());
+    assert_eq!(read(&format!("{settings}.bak")), trailing);
+
+    // Truly broken settings.json is never overwritten and names the file, reason, and backup command.
+    write(&settings, "{ \"model\": ");
+    let err = copy_provider_hooks(&sys, &bundle, &project, &[".gemini"], false, None, None, None).unwrap_err();
+    assert!(err.contains(&settings), "{err}");
+    assert!(err.contains("isn't valid JSON"), "{err}");
+    assert!(err.contains(".bak"), "{err}");
+    assert!(err.contains("impeccable install"), "{err}");
+    assert_eq!(read(&settings), "{ \"model\": ");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -705,6 +898,7 @@ fn user_scope_keeps_project_hook_when_bundle_has_no_replacement() {
         false,
         Some(&home),
         Some(&project),
+        None,
     )
     .unwrap();
 
@@ -712,6 +906,392 @@ fn user_scope_keeps_project_hook_when_bundle_has_no_replacement() {
     assert!(std::path::Path::new(&project_manifest).exists());
     assert!(!std::path::Path::new(&jsp::join(&[&home, ".claude", "settings.json"])).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn user_scope_install_reports_each_manifest_path_it_wrote() {
+    // #1190: a global install writes the Claude and Codex hooks under
+    // home and reports each manifest path it wrote.
+    let dir = tmp_dir("user-scope-hook-paths");
+    let root = dir.to_string_lossy().into_owned();
+    let bundle = jsp::join(&[&root, "bundle"]);
+    let home = jsp::join(&[&root, "home"]);
+    let project = jsp::join(&[&root, "project"]);
+    write(&jsp::join(&[&bundle, ".claude", "settings.json"]), &claude_bundle_manifest().to_string());
+    write(&jsp::join(&[&bundle, ".codex", "hooks.json"]), &claude_bundle_manifest().to_string());
+    std::fs::create_dir_all(&project).unwrap();
+    let sys = home_sys(&home, &home, &[]);
+
+    let written = copy_provider_hooks(&sys, &bundle, &project, &[".claude", ".agents"], false, Some(&home), Some(&project), None).unwrap();
+
+    assert_eq!(
+        written,
+        [
+            jsp::join(&[&home, ".claude", "settings.json"]),
+            jsp::join(&[&home, ".codex", "hooks.json"]),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─── #1190: global installs put Codex and Cursor hooks under home ───────────
+
+/// A `Sys` whose home is `home` on every platform, running in `cwd`.
+fn home_sys(home: &str, cwd: &str, extra: &[(&str, &str)]) -> Sys {
+    let mut env = HashMap::new();
+    env.insert("HOME".to_string(), home.to_string());
+    env.insert("USERPROFILE".to_string(), home.to_string());
+    for (k, v) in extra {
+        env.insert(k.to_string(), v.to_string());
+    }
+    Sys::new(env, cwd.to_string())
+}
+
+/// The shipped bundle manifests (the current wiring for each provider).
+fn write_current_bundle(bundle: &str, providers: &[&str]) {
+    for target in impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS {
+        if !providers.contains(&target.provider) {
+            continue;
+        }
+        let spec = &provider_hook_artifacts(target.provider)[0];
+        write(&jsp::join(&[bundle, spec.source_provider, spec.rel]), &(target.manifest)().to_string());
+    }
+}
+
+struct HomeFixture {
+    dir: std::path::PathBuf,
+    bundle: String,
+    home: String,
+    project: String,
+}
+
+impl Drop for HomeFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn home_fixture(name: &str) -> HomeFixture {
+    let dir = tmp_dir(name);
+    let root = dir.to_string_lossy().into_owned();
+    let fx = HomeFixture {
+        bundle: jsp::join(&[&root, "bundle"]),
+        home: jsp::join(&[&root, "home"]),
+        project: jsp::join(&[&root, "project"]),
+        dir,
+    };
+    std::fs::create_dir_all(&fx.project).unwrap();
+    std::fs::create_dir_all(&fx.home).unwrap();
+    write_current_bundle(&fx.bundle, &[".agents", ".cursor", ".github"]);
+    // The installed home skills: a home hook is current only when its
+    // launcher exists.
+    for p in [".agents", ".cursor"] {
+        write(&skill_launcher(&fx.home, p), "#!/bin/sh\n");
+    }
+    fx
+}
+
+fn exists(p: &str) -> bool {
+    std::path::Path::new(p).exists()
+}
+
+fn all_commands_name(manifest: &str, skill_dir: &str) -> bool {
+    let value: Value = serde_json::from_str(&read(manifest)).unwrap();
+    let cmds = commands(&value);
+    !cmds.is_empty() && cmds.iter().all(|c| command_names_skill_dir(c.split_once('=').unwrap().1, skill_dir))
+}
+
+#[test]
+fn skill_dir_match_reads_every_command_spelling_the_installer_writes() {
+    // The exact Windows strings PR #1378's CI wrote: the POSIX guard with
+    // single backslashes, and Cursor's double-quoted guard whose backslashes
+    // JSON-doubling left in the command text.
+    let home = r"D:\a\_temp\tmp\impeccable-home-hooks-e2e-10836-1794278891894509500\home";
+    let dir = format!(r"{home}\.cursor\skills\impeccable");
+    let posix = format!(r"[ ! -f '{dir}\scripts\impeccable' ] || '{dir}\scripts\impeccable' hook");
+    assert!(command_names_skill_dir_for(&posix, &dir, true));
+    let doubled = format!("[ ! -f {q} ] || {q} hook", q = serde_json::to_string(&format!(r"{dir}\scripts\impeccable")).unwrap());
+    assert!(doubled.contains(r"\\"), "{doubled}");
+    assert!(command_names_skill_dir_for(&doubled, &dir, true));
+    // The `cmd /c` shim form (Antigravity on Windows, Codex `commandWindows`).
+    let shim = format!(r#"cmd /c if exist "{dir}\scripts\impeccable.cmd" "{dir}\scripts\impeccable.cmd" hook"#);
+    assert!(command_names_skill_dir_for(&shim, &dir, true));
+    // A verbatim-prefixed or differently cased skill dir still matches.
+    assert!(command_names_skill_dir_for(&posix, &format!(r"\\?\{dir}"), true));
+    assert!(command_names_skill_dir_for(&posix, &dir.replace("D:", "d:").replace("home", "HOME"), true));
+    // POSIX paths keep their case and stay distinct from a sibling skill.
+    let unix = "[ ! -f '/home/u/.cursor/skills/impeccable/scripts/impeccable' ] || '/home/u/.cursor/skills/impeccable/scripts/impeccable' hook";
+    assert!(command_names_skill_dir_for(unix, "/home/u/.cursor/skills/impeccable", false));
+    assert!(!command_names_skill_dir_for(unix, "/home/U/.cursor/skills/impeccable", false));
+    assert!(!command_names_skill_dir_for(unix, "/home/u/.cursor/skills/impeccable-old", false));
+    assert!(!command_names_skill_dir_for("\".cursor/skills/impeccable/scripts/impeccable\" hook", "/home/u/.cursor/skills/impeccable", false));
+}
+
+#[test]
+fn skill_dir_match_decodes_a_shell_quoted_apostrophe() {
+    // `sh_single_quote` writes `/home/Ann's` as `'/home/Ann'\''s'`.
+    let dir = "/home/Ann's/.cursor/skills/impeccable";
+    let q = sh_single_quote(&format!("{dir}/scripts/impeccable"));
+    assert!(q.contains("'\\''"), "{q}");
+    let command = format!("[ ! -f {q} ] || {q} hook");
+    assert!(command_names_skill_dir_for(&command, dir, false));
+    assert!(command_names_skill_dir_for(&command, dir, true));
+}
+
+#[test]
+fn global_install_prunes_the_project_copy_under_a_home_with_an_apostrophe() {
+    let dir = tmp_dir("home-apostrophe");
+    let root = dir.to_string_lossy().into_owned();
+    let bundle = jsp::join(&[&root, "bundle"]);
+    let home = jsp::join(&[&root, "Ann's home"]);
+    let project = jsp::join(&[&root, "project"]);
+    write_current_bundle(&bundle, &[".cursor"]);
+    let launcher = skill_launcher(&home, ".cursor");
+    write(&launcher, "#!/bin/sh\n");
+    let q = sh_single_quote(&launcher);
+    let project_cursor = jsp::join(&[&project, ".cursor", "hooks.json"]);
+    write(&project_cursor, &json!({ "version": 1, "hooks": { "postToolUse": [{ "command": format!("[ ! -f {q} ] || {q} hook"), "matcher": "^Write$" }, { "command": "./format.sh" }] } }).to_string());
+    let sys = home_sys(&home, &project, &[]);
+
+    copy_provider_hooks(&sys, &bundle, &project, &[".cursor"], false, Some(&home), Some(&project), None).unwrap();
+
+    let after: Value = serde_json::from_str(&read(&project_cursor)).unwrap();
+    assert_eq!(after, json!({ "version": 1, "hooks": { "postToolUse": [{ "command": "./format.sh" }] } }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dead_home_hook_does_not_count_as_installed() {
+    let fx = home_fixture("home-hooks-legacy");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    for (provider, rel, legacy) in [
+        (".agents", ".codex/hooks.json", json!({ "hooks": { "PostToolUse": [{ "matcher": "Edit|Write|apply_patch", "hooks": [{ "type": "command", "command": format!("node '{}/.agents/skills/impeccable/scripts/hook.mjs'", fx.home) }] }] } })),
+        (".cursor", ".cursor/hooks.json", json!({ "version": 1, "hooks": { "preToolUse": [{ "command": format!("node '{}/.cursor/skills/impeccable/scripts/hook-before-edit.mjs'", fx.home) }] } })),
+    ] {
+        let path = jsp::join(&[&fx.home, rel]);
+        write(&path, &legacy.to_string());
+        assert!(file_has_impeccable_hook_marker(&path));
+        assert!(!hook_installed_for_provider_at_scope(&sys, &fx.project, provider, true), "{provider}");
+    }
+    // Current entries, but the home launcher is gone: dead too.
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+    assert!(hook_installed_for_provider_at_scope(&sys, &fx.project, ".cursor", true));
+    std::fs::remove_file(skill_launcher(&fx.home, ".cursor")).unwrap();
+    assert!(!hook_installed_for_provider_at_scope(&sys, &fx.project, ".cursor", true));
+}
+
+#[test]
+fn global_install_writes_codex_and_cursor_hooks_under_home() {
+    let fx = home_fixture("home-hooks");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+
+    let written = copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".agents", ".cursor", ".github"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+
+    let codex = jsp::join(&[&fx.home, ".codex", "hooks.json"]);
+    let cursor = jsp::join(&[&fx.home, ".cursor", "hooks.json"]);
+    let github = jsp::join(&[&fx.project, ".github", "hooks", "impeccable.json"]);
+    assert_eq!(written, [codex.clone(), cursor.clone(), github.clone()]);
+    assert!(all_commands_name(&codex, &jsp::join(&[&fx.home, ".agents", "skills", "impeccable"])), "{}", read(&codex));
+    assert!(all_commands_name(&cursor, &jsp::join(&[&fx.home, ".cursor", "skills", "impeccable"])), "{}", read(&cursor));
+    // Copilot stays in the project; nothing else lands there.
+    assert!(exists(&github));
+    for rel in [".codex", ".cursor"] {
+        assert!(!exists(&jsp::join(&[&fx.project, rel])), "{rel} written into the project");
+    }
+    // The installed check follows the manifests home.
+    for p in [".agents", ".cursor"] {
+        assert!(hook_installed_for_provider_at_scope(&sys, &fx.project, p, true), "{p}");
+        assert!(!hook_installed_for_provider_at_scope(&sys, &fx.project, p, false), "{p}");
+    }
+}
+
+#[test]
+fn global_codex_hook_honors_codex_home() {
+    let fx = home_fixture("codex-home");
+    let codex_home = jsp::join(&[&fx.dir.to_string_lossy(), "codex-home"]);
+    let sys = home_sys(&fx.home, &fx.project, &[("CODEX_HOME", &codex_home)]);
+
+    let written = copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".agents"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+
+    let dest = std::path::Path::new(&fx.project).join(&codex_home).join("hooks.json").to_string_lossy().into_owned();
+    assert_eq!(written, [dest.clone()]);
+    assert!(all_commands_name(&dest, &jsp::join(&[&fx.home, ".agents", "skills", "impeccable"])), "{}", read(&dest));
+    assert!(!exists(&jsp::join(&[&fx.home, ".codex", "hooks.json"])));
+    assert!(!exists(&jsp::join(&[&fx.project, ".codex"])));
+    // The path `context` reads for a user-scope Codex hook is this one.
+    assert_eq!(impeccable_context::context_cli::user_hook_manifest("codex", &sys.cwd, &sys.env).as_deref(), Some(dest.as_str()));
+}
+
+#[test]
+fn global_install_keeps_the_users_own_home_hooks() {
+    let fx = home_fixture("home-hooks-merge");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    let codex = jsp::join(&[&fx.home, ".codex", "hooks.json"]);
+    let cursor = jsp::join(&[&fx.home, ".cursor", "hooks.json"]);
+    write(&codex, &json!({ "hooks": { "PostToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "./lint.sh" }] }], "SessionStart": [{ "hooks": [{ "type": "command", "command": "./hello.sh" }] }] } }).to_string());
+    write(&cursor, &json!({ "version": 1, "theme": "mine", "hooks": { "stop": [{ "command": "./notify.sh" }] } }).to_string());
+
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".agents", ".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+
+    let codex_after: Value = serde_json::from_str(&read(&codex)).unwrap();
+    let post = codex_after["hooks"]["PostToolUse"].as_array().unwrap();
+    assert_eq!(post[0], json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "./lint.sh" }] }));
+    assert!(post.len() >= 2 && value_has_impeccable_hook_marker(&post[1]));
+    assert_eq!(codex_after["hooks"]["SessionStart"], json!([{ "hooks": [{ "type": "command", "command": "./hello.sh" }] }]));
+    let cursor_after: Value = serde_json::from_str(&read(&cursor)).unwrap();
+    assert_eq!(cursor_after["theme"], "mine");
+    assert_eq!(cursor_after["hooks"]["stop"], json!([{ "command": "./notify.sh" }]));
+    assert!(value_has_impeccable_hook_marker(&cursor_after["hooks"]["postToolUse"]));
+
+    // A home manifest that is not JSON is never replaced without --force.
+    write(&cursor, "{ broken");
+    let err = copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap_err();
+    assert!(err.contains("Existing hook manifest is not valid JSON") && err.contains(&cursor), "{err}");
+    assert_eq!(read(&cursor), "{ broken");
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".cursor"], true, Some(&fx.home), Some(&fx.project), None).unwrap();
+    assert_eq!(read(&format!("{cursor}.bak")), "{ broken");
+}
+
+#[test]
+fn project_install_still_writes_project_manifests() {
+    let fx = home_fixture("project-hooks");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+
+    let written = copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".agents", ".cursor"], false, None, None, None).unwrap();
+
+    assert_eq!(
+        written,
+        [
+            jsp::join(&[&fx.project, ".codex", "hooks.json"]),
+            jsp::join(&[&fx.project, ".cursor", "hooks.json"]),
+        ]
+    );
+    for rel in [".codex/hooks.json", ".cursor/hooks.json"] {
+        assert!(!exists(&jsp::join(&[&fx.home, rel])), "{rel} written under home");
+    }
+}
+
+#[test]
+fn global_install_prunes_only_the_stale_project_copy_of_the_home_hook() {
+    let fx = home_fixture("home-hooks-dedupe");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    // What an older global install left in the project: the Cursor hook
+    // naming the home skill beside the user's own hook, and a Codex manifest
+    // holding nothing but ours.
+    let cursor_skill = jsp::join(&[&fx.home, ".cursor", "skills", "impeccable", "scripts", "impeccable"]);
+    let old_cursor = format!("[ ! -f '{cursor_skill}' ] || '{cursor_skill}' hook");
+    let project_cursor = jsp::join(&[&fx.project, ".cursor", "hooks.json"]);
+    write(&project_cursor, &json!({ "version": 1, "hooks": {
+        "postToolUse": [{ "command": old_cursor, "matcher": "^Write$", "timeout": 5 }, { "command": "./format.sh" }],
+    } }).to_string());
+    let codex_skill = jsp::join(&[&fx.home, ".agents", "skills", "impeccable", "scripts", "impeccable"]);
+    let project_codex = jsp::join(&[&fx.project, ".codex", "hooks.json"]);
+    write(&project_codex, &json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": format!("[ ! -f '{codex_skill}' ] || '{codex_skill}' hook") }] }] } }).to_string());
+
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".agents", ".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+
+    let cursor_after: Value = serde_json::from_str(&read(&project_cursor)).unwrap();
+    assert_eq!(cursor_after, json!({ "version": 1, "hooks": { "postToolUse": [{ "command": "./format.sh" }] } }));
+    assert!(!exists(&project_codex), "{}", read(&project_codex));
+    for home_manifest in [jsp::join(&[&fx.home, ".cursor", "hooks.json"]), jsp::join(&[&fx.home, ".codex", "hooks.json"])] {
+        assert!(file_has_impeccable_hook_marker(&home_manifest), "{home_manifest}");
+    }
+}
+
+#[test]
+fn global_install_keeps_a_project_owned_hook_on_the_project_skill() {
+    // The project has its own Cursor skill and a stale hook naming it. A
+    // global install repairs that hook against the project skill, so the
+    // cleanup that follows does not mistake it for a global leftover.
+    let fx = home_fixture("home-hooks-project-owned");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+    assert!(file_has_impeccable_hook_marker(&jsp::join(&[&fx.home, ".cursor", "hooks.json"])));
+    write(&jsp::join(&[&fx.project, ".cursor", "skills", "impeccable", "scripts", "impeccable"]), "#!/bin/sh\n");
+    let project_cursor = jsp::join(&[&fx.project, ".cursor", "hooks.json"]);
+    write(&project_cursor, &json!({ "version": 1, "hooks": {
+        "postToolUse": [{ "command": "node .cursor/skills/impeccable/scripts/hook.mjs", "matcher": "^Write$", "timeout": 5 }],
+    } }).to_string());
+
+    repair_stale_hook_manifests(&sys, &fx.project, &[".cursor"], Some(&fx.home)).unwrap();
+    assert!(prune_duplicate_home_hooks(&sys, &fx.home, &fx.project, &[".cursor"]).unwrap().is_empty());
+
+    let after = read(&project_cursor);
+    assert!(file_has_impeccable_hook_marker(&project_cursor), "{after}");
+    assert!(!after.contains("hook.mjs"), "{after}");
+    assert!(!after.contains(&fx.home), "{after}");
+    assert!(after.contains(".cursor/skills/impeccable/scripts/impeccable"), "{after}");
+}
+
+#[test]
+fn first_global_install_repairs_and_prunes_a_v3_project_hook() {
+    // A v3 install left a `node .../hook.mjs` Cursor hook in the project,
+    // naming a project skill that is gone. The first global install retargets
+    // it at the home skill and then prunes it as a duplicate of the home hook.
+    let fx = home_fixture("home-hooks-first-install-v3");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    let project_cursor = jsp::join(&[&fx.project, ".cursor", "hooks.json"]);
+    write(&project_cursor, &json!({ "version": 1, "hooks": {
+        "postToolUse": [{ "command": "node .cursor/skills/impeccable/scripts/hook.mjs", "matcher": "^Write$", "timeout": 5 }],
+    } }).to_string());
+
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+
+    assert!(file_has_impeccable_hook_marker(&jsp::join(&[&fx.home, ".cursor", "hooks.json"])));
+    let after = std::fs::read_to_string(&project_cursor).unwrap_or_default();
+    assert!(!after.contains("hook.mjs"), "{after}");
+    assert!(!file_has_impeccable_hook_marker(&project_cursor), "{after}");
+}
+
+#[test]
+fn first_global_install_leaves_a_v3_project_hook_when_no_home_hook_is_written() {
+    // The bundle has no Cursor hook, so nothing is written to home. The v3
+    // project hook must not be retargeted at a home path nothing prunes.
+    let fx = home_fixture("home-hooks-first-install-no-artifact");
+    let bundle = jsp::join(&[&fx.dir.to_string_lossy(), "bundle-no-cursor"]);
+    write_current_bundle(&bundle, &[".agents"]);
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    let project_cursor = jsp::join(&[&fx.project, ".cursor", "hooks.json"]);
+    let text = json!({ "version": 1, "hooks": {
+        "postToolUse": [{ "command": "node .cursor/skills/impeccable/scripts/hook.mjs", "matcher": "^Write$", "timeout": 5 }],
+    } }).to_string();
+    write(&project_cursor, &text);
+
+    copy_provider_hooks(&sys, &bundle, &fx.project, &[".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+
+    assert!(!exists(&jsp::join(&[&fx.home, ".cursor", "hooks.json"])));
+    assert_eq!(read(&project_cursor), text);
+}
+
+#[test]
+fn first_global_install_never_rewrites_committed_claude_settings() {
+    let fx = home_fixture("home-hooks-first-install-claude");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    let settings = jsp::join(&[&fx.project, ".claude", "settings.json"]);
+    let text = json!({ "hooks": { "PostToolUse": [{ "hooks": [{ "type": "command", "command": "node .claude/skills/impeccable/scripts/hook.mjs" }] }] } }).to_string();
+    write(&settings, &text);
+
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".claude", ".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+
+    assert_eq!(read(&settings), text);
+}
+
+#[test]
+fn stale_project_copy_stays_while_the_home_hook_is_not_wired() {
+    let fx = home_fixture("home-hooks-unwired");
+    let sys = home_sys(&fx.home, &fx.project, &[]);
+    let cursor_skill = jsp::join(&[&fx.home, ".cursor", "skills", "impeccable", "scripts", "impeccable"]);
+    let project_cursor = jsp::join(&[&fx.project, ".cursor", "hooks.json"]);
+    let text = json!({ "version": 1, "hooks": { "postToolUse": [{ "command": format!("[ ! -f '{cursor_skill}' ] || '{cursor_skill}' hook"), "matcher": "^Write$", "timeout": 5 }] } }).to_string();
+    write(&project_cursor, &text);
+    // No home manifest at all: nothing is pruned.
+    assert!(prune_duplicate_home_hooks(&sys, &fx.home, &fx.project, &[".cursor"]).unwrap().is_empty());
+    assert_eq!(read(&project_cursor), text);
+    // Running from home itself never prunes the home manifest as a "project".
+    copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".cursor"], false, Some(&fx.home), Some(&fx.project), None).unwrap();
+    let home_cursor = jsp::join(&[&fx.home, ".cursor", "hooks.json"]);
+    assert!(prune_duplicate_home_hooks(&sys, &fx.home, &fx.home, &[".cursor"]).unwrap().is_empty());
+    assert!(file_has_impeccable_hook_marker(&home_cursor));
 }
 
 #[test]
@@ -732,12 +1312,12 @@ fn github_user_scope_install_points_the_project_hook_at_the_home_skill() {
 
     // An older global install left the portable form behind: not installed.
     write(&manifest, &github_bundle_manifest().to_string());
-    assert!(hook_installed_for_provider(&project, ".github"));
-    assert!(!hook_installed_for_provider_at_scope(&project, ".github", true));
-    assert!(hook_installed_for_provider_at_scope(&project, ".github", false));
+    assert!(hook_installed_for_provider(&sys, &project, ".github"));
+    assert!(!hook_installed_for_provider_at_scope(&sys, &project, ".github", true));
+    assert!(hook_installed_for_provider_at_scope(&sys, &project, ".github", false));
 
-    let written = copy_provider_hooks(&sys, &bundle, &project, &[".github"], false, Some(&home), Some(&project)).unwrap();
-    assert_eq!(written, [".github"]);
+    let written = copy_provider_hooks(&sys, &bundle, &project, &[".github"], false, Some(&home), Some(&project), None).unwrap();
+    assert_eq!(written, [manifest.clone()]);
     let after: Value = serde_json::from_str(&read(&manifest)).unwrap();
     let gp = skill_launcher(&home, ".github");
     let expected = if cfg!(windows) {
@@ -748,16 +1328,176 @@ fn github_user_scope_install_points_the_project_hook_at_the_home_skill() {
     };
     assert_eq!(after["hooks"]["postToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(after["hooks"]["postToolUse"][0]["bash"], Value::String(expected));
-    assert!(hook_installed_for_provider_at_scope(&project, ".github", true));
+    assert!(hook_installed_for_provider_at_scope(&sys, &project, ".github", true));
 
     // A project that ships its own Copilot skill keeps the committed,
     // portable manifest even when the user installs globally.
     write(&skill_launcher(&project, ".github"), "#!/bin/sh\n");
     write(&manifest, &github_bundle_manifest().to_string());
-    assert!(hook_installed_for_provider_at_scope(&project, ".github", true));
-    copy_provider_hooks(&sys, &bundle, &project, &[".github"], false, Some(&home), Some(&project)).unwrap();
+    assert!(hook_installed_for_provider_at_scope(&sys, &project, ".github", true));
+    copy_provider_hooks(&sys, &bundle, &project, &[".github"], false, Some(&home), Some(&project), None).unwrap();
     let kept: Value = serde_json::from_str(&read(&manifest)).unwrap();
     assert_eq!(kept["hooks"]["postToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(kept["hooks"]["postToolUse"][0]["bash"], GITHUB_PORTABLE);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn partial_shared_settings_never_prune_the_project_hook() {
+    let dir = tmp_dir("partial-shared");
+    let root = dir.join("project").to_string_lossy().into_owned();
+    let bundle = dir.join("bundle").to_string_lossy().into_owned();
+    let home = dir.join("home").to_string_lossy().into_owned();
+    let sys = sys_with_home(&home);
+    let target = impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS.iter().find(|t| t.provider == ".claude").unwrap();
+    let fresh = (target.manifest)();
+    write(&format!("{bundle}/.claude/settings.json"), &fresh.to_string());
+    write(&format!("{root}/.claude/settings.local.json"), &fresh.to_string());
+    let mut partial = fresh;
+    partial["hooks"].as_object_mut().unwrap().remove("Stop");
+    write(&format!("{root}/.claude/settings.json"), &partial.to_string());
+    copy_provider_hooks(&sys, &bundle, &root, &[".claude"], false, None, None, None).unwrap();
+    assert!(std::path::Path::new(&format!("{root}/.claude/settings.local.json")).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn partial_user_settings_never_prune_the_project_hook() {
+    let dir = tmp_dir("partial-user");
+    let root = dir.join("project").to_string_lossy().into_owned();
+    let home = dir.join("home").to_string_lossy().into_owned();
+    let sys = sys_with_home(&home);
+    write(&format!("{home}/.claude/skills/impeccable/scripts/impeccable"), "");
+    let command = user_claude_hook_command(&home, cfg!(windows)).unwrap();
+    write(&format!("{home}/.claude/settings.json"), &json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command}]}]}}).to_string());
+    let local = format!("{root}/.claude/settings.local.json");
+    write(&local, &json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command}]}]}}).to_string());
+    prune_duplicate_claude_hooks(&sys, &home, &root).unwrap();
+    assert!(std::path::Path::new(&local).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ─── Antigravity named hooks (.agents/hooks.json, ~/.gemini/config/hooks.json) ─
+
+fn agy_bundle_manifest() -> Value {
+    use impeccable_context::hook_wiring::{antigravity_hook_command, antigravity_manifest_for_command};
+    antigravity_manifest_for_command(&antigravity_hook_command(false))
+}
+
+#[test]
+fn antigravity_install_and_hooks_on_write_the_same_command_per_platform() {
+    // ZpR: `hooks on` and install/update must agree on both platforms, or each
+    // rewrites the other's entry and the wiring check flips.
+    use impeccable_context::hook_wiring::{antigravity_hook_command, antigravity_manifest_for_command};
+    for win32 in [false, true] {
+        let installed = rewrite_hook_commands_for_platform(&agy_bundle_manifest(), ".agent", "/proj", false, win32);
+        assert_eq!(installed, antigravity_manifest_for_command(&antigravity_hook_command(win32)), "win32={win32}");
+    }
+    let win = antigravity_hook_command(true);
+    assert!(win.starts_with("cmd /c") || win.contains(".cmd"), "{win}");
+    assert!(!win.contains("[ ! -f"), "{win}");
+}
+
+#[test]
+fn antigravity_prune_strips_only_impeccable_entries_from_named_hooks() {
+    let dir = tmp_dir("agy-prune");
+    let path = dir.join("hooks.json").to_string_lossy().into_owned();
+    let mut manifest = agy_bundle_manifest();
+    manifest["impeccable"]["PostToolUse"].as_array_mut().unwrap()
+        .push(json!({ "matcher": "run_command", "hooks": [{ "type": "command", "command": "./mine.sh" }] }));
+    manifest["lint"] = json!({ "PostToolUse": [{ "matcher": "write_to_file", "hooks": [{ "type": "command", "command": "./lint.sh" }] }] });
+    manifest["$schema"] = json!("https://example.invalid/hooks.json");
+    write(&path, &manifest.to_string());
+    assert!(file_has_impeccable_hook_marker(&path));
+    assert!(prune_impeccable_hook_from_manifest(&path).unwrap());
+    let after: Value = serde_json::from_str(&read(&path)).unwrap();
+    assert!(!value_has_impeccable_hook_marker(&after), "{after}");
+    assert_eq!(after["lint"]["PostToolUse"][0]["hooks"][0]["command"], "./lint.sh");
+    assert_eq!(after["impeccable"]["PostToolUse"].as_array().unwrap().len(), 1);
+    assert!(after["impeccable"].get("Stop").is_none());
+    assert_eq!(after["$schema"], "https://example.invalid/hooks.json");
+
+    // A manifest that held only our hook is removed outright.
+    write(&path, &agy_bundle_manifest().to_string());
+    assert!(prune_impeccable_hook_from_manifest(&path).unwrap());
+    assert!(!std::path::Path::new(&path).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_leaves_a_hookless_claude_settings_file_alone() {
+    // The named-hook branch must not treat a Claude settings file without a
+    // `hooks` key as Antigravity's shape and drop its other keys.
+    let dir = tmp_dir("claude-perms");
+    let path = dir.join("settings.json").to_string_lossy().into_owned();
+    let settings = json!({ "permissions": { "allow": ["Bash(.claude/skills/impeccable/scripts/impeccable hook)"] }, "model": "x" });
+    write(&path, &settings.to_string());
+    assert!(!file_has_impeccable_hook_marker(&path));
+    assert!(!prune_impeccable_hook_from_manifest(&path).unwrap());
+    let after: Value = serde_json::from_str(&read(&path)).unwrap();
+    assert_eq!(after, settings);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn antigravity_user_install_writes_the_global_manifest_and_prunes_a_dead_project_entry() {
+    // ZpM / ZpU: a `--user` install writes ~/.gemini/config/hooks.json, counts
+    // it as installed, and removes a project `.agents/hooks.json` entry whose
+    // `../.agent/skills/...` launcher is missing.
+    let dir = tmp_dir("agy-user");
+    let root = dir.to_string_lossy().into_owned();
+    let bundle = jsp::join(&[&root, "bundle"]);
+    let home = jsp::join(&[&root, "home"]);
+    let project = jsp::join(&[&root, "project"]);
+    write(&jsp::join(&[&bundle, ".agents", "hooks.json"]), &agy_bundle_manifest().to_string());
+    write(&jsp::join(&[&home, ".gemini", "config", "skills", "impeccable", "scripts", "impeccable"]), "#!/bin/sh\n");
+    let project_manifest = jsp::join(&[&project, ".agents", "hooks.json"]);
+    let mut project_hooks = agy_bundle_manifest();
+    project_hooks["lint"] = json!({ "Stop": [{ "type": "command", "command": "./lint.sh" }] });
+    write(&project_manifest, &project_hooks.to_string());
+    let mut env = HashMap::new();
+    env.insert("HOME".to_string(), home.clone());
+    env.insert("USERPROFILE".to_string(), home.clone());
+    let sys = Sys::new(env, home.clone());
+
+    assert!(!hook_installed_for_provider_at_scope(&sys, &home, ".agent", true));
+    let written = copy_provider_hooks(&sys, &bundle, &project, &[".agent"], false, Some(&home), Some(&project), None).unwrap();
+    let global = jsp::join(&[&home, ".gemini", "config", "hooks.json"]);
+    assert_eq!(written, [global.clone()]);
+    let after: Value = serde_json::from_str(&read(&global)).unwrap();
+    let cmd = after["impeccable"]["Stop"][0]["command"].as_str().unwrap();
+    assert!(cmd.contains(&jsp::join(&[&home, ".gemini", "config", "skills", "impeccable", "scripts", "impeccable"])) || cfg!(windows), "{cmd}");
+    assert!(hook_installed_for_provider_at_scope(&sys, &home, ".agent", true));
+
+    let project_after: Value = serde_json::from_str(&read(&project_manifest)).unwrap();
+    assert!(!value_has_impeccable_hook_marker(&project_after), "{project_after}");
+    assert_eq!(project_after["lint"]["Stop"][0]["command"], "./lint.sh");
+
+    // An entry naming a launcher elsewhere may still run: kept.
+    let elsewhere = jsp::join(&[&root, "vendor", "skills", "impeccable", "scripts", "impeccable"]);
+    let custom = impeccable_context::hook_wiring::antigravity_manifest_for_command(&format!("[ ! -f '{elsewhere}' ] || '{elsewhere}' hook"));
+    assert!(value_has_impeccable_hook_marker(&custom), "the custom entry must read as ours, or the prune would skip it anyway");
+    write(&project_manifest, &custom.to_string());
+    copy_provider_hooks(&sys, &bundle, &project, &[".agent"], false, Some(&home), Some(&project), None).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&read(&project_manifest)).unwrap(), custom);
+
+    // A project that ships its own Antigravity skill keeps its shared entry.
+    write(&project_manifest, &agy_bundle_manifest().to_string());
+    write(&skill_launcher(&project, ".agent"), "#!/bin/sh\n");
+    copy_provider_hooks(&sys, &bundle, &project, &[".agent"], false, Some(&home), Some(&project), None).unwrap();
+    assert!(value_has_impeccable_hook_marker(&serde_json::from_str::<Value>(&read(&project_manifest)).unwrap()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn antigravity_merge_keeps_a_users_disabled_switch() {
+    let mut existing = agy_bundle_manifest();
+    existing["impeccable"]["enabled"] = json!(false);
+    let merged = merge_hook_manifests(&existing, &agy_bundle_manifest());
+    assert_eq!(merged["impeccable"]["enabled"], json!(false), "{merged}");
+    assert!(value_has_impeccable_hook_marker(&merged));
+    // Without the switch, nothing is added.
+    let merged = merge_hook_manifests(&agy_bundle_manifest(), &agy_bundle_manifest());
+    assert!(merged["impeccable"].get("enabled").is_none());
+    assert_eq!(merged, agy_bundle_manifest());
 }

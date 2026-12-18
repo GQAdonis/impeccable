@@ -23,6 +23,38 @@ pub fn get_local_config_path(root: &str) -> String {
     jsp::join(&[root, ".impeccable", "config.local.json"])
 }
 
+/// Nearest directory at or above `target_path` that carries `.impeccable/config.json`
+/// or `.impeccable/config.local.json`, stopping before `home` and at a `.git`
+/// repository boundary (after checking the `.git` directory itself). Falls back
+/// to `cwd` when no closer config exists.
+pub fn find_config_root(target_path: &str, cwd: &str, home: &str) -> String {
+    let resolved = jsp::resolve(cwd, &[target_path]);
+    let mut dir = if std::path::Path::new(&resolved).is_dir() {
+        resolved
+    } else {
+        jsp::dirname(&resolved)
+    };
+    let home_dirs = crate::design_system::home_dir_forms(cwd, home);
+    loop {
+        if home_dirs.contains(&dir) {
+            return cwd.to_string();
+        }
+        if std::path::Path::new(&get_config_path(&dir)).is_file()
+            || std::path::Path::new(&get_local_config_path(&dir)).is_file()
+        {
+            return dir;
+        }
+        if std::path::Path::new(&jsp::join(&[&dir, ".git"])).exists() {
+            return cwd.to_string();
+        }
+        let parent = jsp::dirname(&dir);
+        if parent == dir {
+            return cwd.to_string();
+        }
+        dir = parent;
+    }
+}
+
 /// JS `safeReadJson`: a JSON object, or None for a missing / invalid / non-object file.
 fn safe_read_json(file_path: &str) -> Option<Map<String, Value>> {
     match read_json(file_path)? {
@@ -1029,28 +1061,7 @@ fn extract_finding_ignore_value_raw(finding: &Finding, rule: &str) -> String {
 
 /// JS `decodeURIComponent` with the source's `try { } catch { raw }` fallback.
 pub fn decode_uri_component(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 < bytes.len() {
-                let hex = &s[i + 1..i + 3];
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-            return s.to_string();
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    match String::from_utf8(out) {
-        Ok(v) => v,
-        Err(_) => s.to_string(),
-    }
+    impeccable_core::browser::driver::decode_uri_component(s).unwrap_or_else(|| s.to_string())
 }
 
 re!(
@@ -1221,6 +1232,9 @@ mod tests {
         assert_eq!(normalize_ignore_value(" 'Open+Sans' "), "open sans");
         assert_eq!(decode_uri_component("Open%20Sans"), "Open Sans");
         assert_eq!(decode_uri_component("bad%zz"), "bad%zz");
+        assert_eq!(decode_uri_component("/tmp/%中.html"), "/tmp/%中.html");
+        assert_eq!(decode_uri_component("%E"), "%E");
+        assert_eq!(decode_uri_component("%+1"), "%+1");
     }
 
     #[test]

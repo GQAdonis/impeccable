@@ -304,6 +304,72 @@ function __snapStyleRuleAppliesToLiveMatches(rule, matches) {
   }
 }
 
+// Dom::text_wrap_pretty_supported (crates/foundation/src/browser/dom.rs):
+// null where CSS.supports is missing, and the consumer then trusts the
+// computed style.
+function __snapTextWrapPrettySupported() {
+  if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function') return null;
+  try { return CSS.supports('text-wrap', 'pretty') || CSS.supports('text-wrap-style', 'pretty'); }
+  catch { return null; }
+}
+
+// Dom::document_font_faces (crates/foundation/src/browser/dom.rs): each
+// face in document.fonts as [family, status], quotes stripped, one entry per
+// distinct pair. null where the FontFaceSet cannot be read.
+function __snapFontFaces() {
+  try {
+    if (typeof document === 'undefined' || !document.fonts || typeof document.fonts.forEach !== 'function') return null;
+    const seen = new Set();
+    const out = [];
+    document.fonts.forEach((face) => {
+      if (out.length >= 512) return;
+      const family = String(face.family || '').trim().replace(/^['"]|['"]$/g, '');
+      const status = String(face.status || '');
+      const key = family + '\u0000' + status;
+      if (!family || seen.has(key)) return;
+      seen.add(key);
+      out.push([family, status]);
+    });
+    return out;
+  } catch { return null; }
+}
+
+// Dom::rendered_faces (crates/foundation/src/browser/dom.rs): for each
+// face that heads the font-family of an element holding text, whether the
+// browser draws text in it at all, installed or loaded: a canvas measures a
+// probe string in "<face>", <generic> against <generic> alone for three
+// generics, and any difference means the face is drawn. Synchronous, so a
+// webfont still loading reads as not drawn (document.fonts says loading).
+// null where no 2D canvas is available.
+function __snapRenderedFaces() {
+  try {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx || typeof ctx.measureText !== 'function') return null;
+    const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-apple-system', 'blinkmacsystemfont']);
+    const faces = [];
+    const seen = new Set();
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    let steps = 0;
+    for (let node = walker.nextNode(); node && steps < 5000 && faces.length < 40; node = walker.nextNode()) {
+      steps++;
+      if (!node.nodeValue || !node.nodeValue.trim() || !node.parentElement) continue;
+      const stack = getComputedStyle(node.parentElement).fontFamily || '';
+      const first = stack.split(',').map((f) => f.trim().replace(/^['"]|['"]$/g, '')).find((f) => f && !generic.has(f.toLowerCase()));
+      if (!first || seen.has(first.toLowerCase())) continue;
+      seen.add(first.toLowerCase());
+      faces.push(first);
+    }
+    const probe = 'mmmmmmmmmmlliiWW@#0123456789';
+    const width = (font) => { ctx.font = font; return ctx.measureText(probe).width; };
+    return faces.map((face) => {
+      const quoted = '"' + face.replace(/["\\]/g, '') + '"';
+      const drawn = ['monospace', 'serif', 'sans-serif'].some((g) => width('72px ' + quoted + ', ' + g) !== width('72px ' + g));
+      return [face, drawn];
+    });
+  } catch { return null; }
+}
+
 function __snapConditionalCssRuleIsActive(rule) {
   const type = Number(rule?.type);
   const constructorName = rule?.constructor?.name || '';
@@ -680,7 +746,34 @@ function __createDrawableIO() {
   };
 }
 
+// What a point hits, looking inside open shadow roots: the document-level
+// calls stop at the host. The top is the innermost element; the stack has
+// each host's shadow stack spliced in front of it.
+function __snapDeepTop(x, y) {
+  let top = document.elementFromPoint(x, y);
+  while (top && top.shadowRoot) {
+    const inner = top.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === top || inner.getRootNode() !== top.shadowRoot) break;
+    top = inner;
+  }
+  return top;
+}
+function __snapDeepStack(x, y) {
+  const stack = typeof document.elementsFromPoint === 'function' ? Array.from(document.elementsFromPoint(x, y)) : [];
+  const expanded = new Set();
+  for (let i = 0; i < stack.length; i++) {
+    const root = stack[i].shadowRoot;
+    if (!root || expanded.has(root)) continue;
+    expanded.add(root);
+    const inner = Array.from(root.elementsFromPoint(x, y)).filter(e => e.getRootNode() === root);
+    stack.splice(i, 0, ...inner);
+    i--;
+  }
+  return stack;
+}
+
 const __impeccableSnapshot = {
+  queryAll: __impeccableQueryAll,
   STYLE_PROPS: __SNAP_STYLE_PROPS,
   PSEUDO_PROPS: __SNAP_PSEUDO_PROPS,
   STATE_PSEUDOS: __SNAP_STATE_PSEUDOS,
@@ -877,6 +970,7 @@ const __impeccableSnapshot = {
       v: 1,
       textLines: true,
       hostname: location.hostname,
+      pathname: location.pathname || '',
       quirks: document.compatMode === 'BackCompat',
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
@@ -886,6 +980,9 @@ const __impeccableSnapshot = {
       keyframes: __snapKeyframes(keyframeKeys),
       keyframeKeys,
       linkedCss: __snapLinkedStylesheetText(),
+      prettyWrap: __snapTextWrapPrettySupported(),
+      fontFaces: __snapFontFaces(),
+      renderedFaces: __snapRenderedFaces(),
       styleProps: __SNAP_STYLE_PROPS,
       pseudoProps: __SNAP_PSEUDO_PROPS,
       strings,
@@ -917,14 +1014,19 @@ const __impeccableSnapshot = {
   // Answer the core's pending questions from the live page.
   answer(needs, capture) {
     const facts = { hits: [] };
+    // A hit in a shadow tree the capture dropped (over the element budget)
+    // answers with the nearest captured host, as the document-level calls do.
+    const hitId = (el) => {
+      while (el && !capture.ids.get(el)) el = el.getRootNode().host || null;
+      return this.idOf(el, capture);
+    };
     for (const [x, y] of (needs && needs.hitTests) || []) {
-      const top = document.elementFromPoint(x, y);
-      const stack = typeof document.elementsFromPoint === 'function' ? document.elementsFromPoint(x, y) : [];
-      facts.hits.push({
-        x, y,
-        top: this.idOf(top, capture),
-        stack: [...stack].map(el => this.idOf(el, capture)).filter(Boolean),
-      });
+      const stack = [];
+      for (const el of __snapDeepStack(x, y)) {
+        const id = hitId(el);
+        if (id && !stack.includes(id)) stack.push(id);
+      }
+      facts.hits.push({ x, y, top: hitId(__snapDeepTop(x, y)), stack });
     }
     return facts;
   },

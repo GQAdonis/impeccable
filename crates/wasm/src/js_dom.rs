@@ -25,6 +25,7 @@ extern "C" {
     fn scroll_x() -> f64;
     fn scroll_y() -> f64;
     fn hostname() -> String;
+    fn pathname() -> String;
     fn element_from_point(x: f64, y: f64) -> u32;
     fn elements_from_point(x: f64, y: f64) -> Vec<u32>;
     fn css_escape(s: &str) -> String;
@@ -32,11 +33,15 @@ extern "C" {
     fn keyframe_keys(name: &str) -> Option<String>;
     fn document_html_for_patterns() -> String;
     fn linked_stylesheet_text() -> String;
+    fn text_wrap_pretty_supported() -> i32;
+    fn document_font_faces() -> Option<String>;
+    fn rendered_faces() -> Option<String>;
     fn tag_name(el: u32) -> String;
     fn namespace_uri(el: u32) -> String;
     fn parent(el: u32) -> u32;
     fn children(el: u32) -> Vec<u32>;
     fn shadow_children(el: u32) -> Vec<u32>;
+    fn shadow_host(el: u32) -> u32;
     fn previous_element_sibling(el: u32) -> u32;
     fn next_element_sibling(el: u32) -> u32;
     fn contains(a: u32, b: u32) -> bool;
@@ -172,6 +177,9 @@ impl Dom for JsDom {
     fn hostname(&self) -> String {
         hostname()
     }
+    fn pathname(&self) -> String {
+        pathname()
+    }
     fn element_from_point(&self, x: f64, y: f64) -> Option<ElId> {
         opt(element_from_point(x, y))
     }
@@ -194,11 +202,24 @@ impl Dom for JsDom {
     fn keyframe_keys(&self, name: &str) -> Option<Vec<String>> {
         serde_json::from_str(&keyframe_keys(name)?).ok()
     }
+    fn document_font_faces(&self) -> Option<Vec<(String, String)>> {
+        serde_json::from_str(&document_font_faces()?).ok()
+    }
+    fn rendered_faces(&self) -> Option<Vec<(String, bool)>> {
+        serde_json::from_str(&rendered_faces()?).ok()
+    }
     fn linked_stylesheet_text(&self) -> String {
         linked_stylesheet_text()
     }
     fn document_html_for_patterns(&self) -> String {
         document_html_for_patterns()
+    }
+    fn text_wrap_pretty_supported(&self) -> Option<bool> {
+        match text_wrap_pretty_supported() {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
     fn tag_name(&self, el: ElId) -> String {
         TAG_CACHE.with(|c| {
@@ -228,6 +249,9 @@ impl Dom for JsDom {
     /// parent and `shadow_trees_recorded` false).
     fn shadow_children(&self, el: ElId) -> Vec<ElId> {
         shadow_children(el)
+    }
+    fn shadow_host(&self, el: ElId) -> Option<ElId> {
+        opt(shadow_host(el))
     }
     fn previous_element_sibling(&self, el: ElId) -> Option<ElId> {
         opt(previous_element_sibling(el))

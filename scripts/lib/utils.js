@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { PROVIDERS } from './transformers/providers.js';
 
 // Per-project artifacts live inside `scripts/` of an installed skill but
 // belong to the consuming project, not the distributable skill. The build
@@ -281,6 +282,19 @@ export function readSourceFiles(rootDir) {
     scripts.push(...readSkillScripts(scriptsDir));
   }
 
+  // Provider payloads beside the skill: the dirs provider configs declare
+  // as pluginPayload.source (skill/hermes-plugin/, skill/pi-extension/),
+  // emitted verbatim.
+  const payloads = {};
+  for (const source of new Set(Object.values(PROVIDERS).map(c => c.pluginPayload?.source).filter(Boolean))) {
+    const dir = path.join(skillDir, source);
+    if (!fs.existsSync(dir)) continue;
+    payloads[source] = fs.readdirSync(dir, { withFileTypes: true })
+      .filter(f => f.isFile())
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(f => ({ name: f.name, content: fs.readFileSync(path.join(dir, f.name), 'utf-8') }));
+  }
+
   const agents = [];
   const agentsDir = path.join(skillDir, 'agents');
   if (fs.existsSync(agentsDir)) {
@@ -303,6 +317,7 @@ export function readSourceFiles(rootDir) {
         claudeName: agentFrontmatter['claude-name'] || name,
         description: agentFrontmatter.description || '',
         tools: agentFrontmatter.tools || '',
+        disallowedTools: agentFrontmatter['disallowed-tools'] || '',
         model: agentFrontmatter.model || '',
         effort: agentFrontmatter.effort || '',
         maxTurns: agentFrontmatter['max-turns'] ? Number(agentFrontmatter['max-turns']) : '',
@@ -317,6 +332,7 @@ export function readSourceFiles(rootDir) {
   skills.push({
     name: frontmatter.name || 'impeccable',
     description: frontmatter.description || '',
+    claudeCodeDescription: frontmatter['claude-code-description'] || '',
     license: frontmatter.license || '',
     compatibility: frontmatter.compatibility || '',
     metadata: frontmatter.metadata || null,
@@ -328,7 +344,8 @@ export function readSourceFiles(rootDir) {
     filePath: skillMdPath,
     references,
     scripts,
-    agents
+    agents,
+    payloads,
   });
 
   return { skills };
@@ -511,7 +528,7 @@ export const PROVIDER_PLACEHOLDERS = {
     model: 'the model',
     config_file: 'AGENTS.md',
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
-    command_prefix: '/'
+    command_prefix: '/skill:'
   },
   'omp': {
     model: 'the model',
@@ -537,6 +554,14 @@ export const PROVIDER_PLACEHOLDERS = {
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
     command_prefix: '/'
   },
+  'muse': {
+    // Muse reads ~/AGENTS.md for operating instructions and has no
+    // vendor-fixed assistant name in user-facing copy.
+    model: 'the model',
+    config_file: 'AGENTS.md',
+    ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
+    command_prefix: '/'
+  },
   veto: {
     model: 'the selected model',
     config_file: '~/.veto/config.json',
@@ -547,12 +572,6 @@ export const PROVIDER_PLACEHOLDERS = {
     model: 'Mistral',
     config_file: 'AGENTS.md',
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
-    command_prefix: '/'
-  },
-  'grok': {
-    model: 'Grok',
-    config_file: 'AGENTS.md',
-    ask_instruction: 'Ask with the AskUserQuestion tool and wait for the answer before continuing.',
     command_prefix: '/'
   },
   'antigravity': {
@@ -569,6 +588,12 @@ export const PROVIDER_PLACEHOLDERS = {
     config_file: 'AGENTS.md',
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
     command_prefix: '/'
+  },
+  'devin': {
+    model: 'Devin',
+    config_file: 'AGENTS.md',
+    ask_instruction: 'Ask with the ask_user_question tool when available, or directly in chat if it is not, and wait for the answer before continuing.',
+    command_prefix: '/'
   }
 };
 
@@ -579,12 +604,13 @@ export const PROVIDER_BLOCK_TAGS = new Set([
   'claude-code',
   'codex',
   'cursor',
+  'devin',
   'dsh',
   'gemini',
   'github',
-  'grok',
   'hermes',
   'kiro',
+  'muse',
   'opencode',
   'pi',
   'omp',

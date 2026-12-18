@@ -9,7 +9,8 @@
 //!    its `scripts/VERSION` exists and `scripts/bin/<os>-<arch>/impeccable`
 //!    does not, the matching engine binary is downloaded from this repo's
 //!    `engine-v<version>` GitHub Release (`IMPECCABLE_DOWNLOAD_BASE` overrides
-//!    the base URL) with `.sha256` verification, so the installed skill is
+//!    the base URL), verified against the skill dir's own
+//!    `scripts/engine-checksums.txt`, so the installed skill is
 //!    self-contained. See `engine_binary`.
 //! 2. Hook manifests are rewritten to invoke the launcher
 //!    (`"<skill>/scripts/impeccable" hook`, `impeccable.cmd` in the Codex
@@ -37,17 +38,8 @@ pub mod util;
 
 use impeccable_common::Io;
 
-/// How a JS code path leaves the verb: `process.exit(code)`, a thrown
-/// `PromptAbortError` (cli.js prints `\nAborted.` and exits 130), or any
-/// other uncaught throw (cli.js prints the message to stderr and exits 1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Flow {
-    Exit(i32),
-    Abort,
-    Throw(String),
-}
-
-pub type R<T> = Result<T, Flow>;
+// How a verb leaves: moved to impeccable-common with the prompts, so the account crate draws with them too.
+pub use impeccable_common::flow::{Flow, R};
 
 /// JS: skills.mjs#run, wrapped in cli.js's `main().catch(...)`.
 pub fn run(args: &[String], io: &mut Io) -> i32 {

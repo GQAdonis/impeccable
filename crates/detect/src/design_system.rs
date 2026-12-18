@@ -27,7 +27,7 @@ use crate::util::{exists, js_string, re, read_json, read_text, ANY, WS};
 const DESIGN_NAMES: &[&str] = &["DESIGN.md", "Design.md", "design.md"];
 
 const FALLBACK_DIRS: &[&str] = &[".agents/context", "docs"];
-const PROJECT_ROOT_MARKERS: &[&str] = &[".git", "package.json", ".impeccable"];
+pub(crate) const PROJECT_ROOT_MARKERS: &[&str] = &[".git", "package.json", ".impeccable"];
 const COLOR_CHANNEL_TOLERANCE: f64 = 6.0;
 const SHADOW_ALPHA_TOLERANCE: f64 = 0.02;
 const RADIUS_TOLERANCE_PX: f64 = 0.5;
@@ -105,7 +105,7 @@ re!(
 );
 re!(
     FONT_DECL_RE,
-    format!("{}{WS}*:{WS}*([^;}}\n]+)", ci("font-family"))
+    format!("{}{WS}*:{WS}*", ci("font-family"))
 );
 re!(
     FONT_JS_RE,
@@ -125,7 +125,7 @@ re!(
 );
 re!(
     BORDER_RADIUS_RE,
-    format!("{}{WS}*:{WS}*([^;}}\n]+)", ci("border-radius"))
+    format!("{}{WS}*:{WS}*", ci("border-radius"))
 );
 re!(
     BORDER_RADIUS_JS_RE,
@@ -133,7 +133,7 @@ re!(
 );
 re!(
     FONT_SIZE_DECL_RE,
-    format!("{}{WS}*:{WS}*([^;}}\n]+)", ci("font-size"))
+    format!("{}{WS}*:{WS}*", ci("font-size"))
 );
 re!(
     FONT_SIZE_JS_RE,
@@ -922,6 +922,11 @@ fn add_clamp_endpoints(out: &mut DesignSystem, raw: &str) -> bool {
 }
 
 fn split_top_level_args(s: &str) -> Vec<String> {
+    split_top_level(s, |ch| ch == ',')
+}
+
+/// Splits on `is_sep` outside parens and quotes; each part is trimmed.
+fn split_top_level(s: &str, is_sep: impl Fn(char) -> bool) -> Vec<String> {
     let mut args = Vec::new();
     let mut depth = 0i32;
     let mut current = String::new();
@@ -947,7 +952,7 @@ fn split_top_level_args(s: &str) -> Vec<String> {
         } else if quote.is_none() && ch == ')' {
             depth -= 1;
         }
-        if ch == ',' && depth == 0 && quote.is_none() {
+        if is_sep(ch) && depth == 0 && quote.is_none() {
             args.push(js::trim(&current).to_string());
             current.clear();
             continue;
@@ -1131,13 +1136,24 @@ fn mtime_ms(p: &str) -> Option<f64> {
 /// JS: design-system.mjs#loadDesignSystemForCwd
 pub fn load_design_system_for_cwd(cwd: &str) -> Option<DesignSystem> {
     let md = resolve_design_md_path(cwd)?;
-    let md_stat = mtime_ms(&md.path);
-    let text = read_text(&md.path)?;
+    // Parse and fingerprint the exact same read; lossy display decoding must
+    // not alter the raw bytes used by the fingerprint contract.
+    let source_bytes = std::fs::read(&md.path).ok()?;
+    let text = crate::util::decode_utf8(&source_bytes);
     let frontmatter = parse_frontmatter(&text)?;
     let sidecar_path = resolve_design_sidecar_path(cwd, &md.context_dir);
     let sidecar = sidecar_path.as_deref().and_then(read_json);
-    let sidecar_stat = sidecar_path.as_deref().and_then(mtime_ms);
-    let md_newer = matches!((md_stat, sidecar_stat), (Some(m), Some(s)) if m > s + 1000.0);
+    // Fingerprints take precedence; legacy unstamped sidecars retain mtime fallback.
+    let md_newer = impeccable_common::design_fingerprint::matches_source(
+        sidecar.as_ref().and_then(|s| s.get("designMdFingerprint")),
+        &source_bytes,
+    )
+    .map(|current| !current)
+    .unwrap_or_else(|| {
+        let md_stat = mtime_ms(&md.path);
+        let sidecar_stat = sidecar_path.as_deref().and_then(mtime_ms);
+        matches!((md_stat, sidecar_stat), (Some(m), Some(s)) if m > s + 1000.0)
+    });
     let mut ds = normalize_design_system(
         Some(&frontmatter),
         sidecar.as_ref(),
@@ -1436,7 +1452,7 @@ fn monorepo_owns_path(root: &str, boundary_dir: &str) -> bool {
 /// never string-matches the physical paths a cwd-resolved target produces,
 /// which would let the post-boundary walk sail through $HOME and inherit
 /// from it.
-fn home_dir_forms(cwd: &str, home: &str) -> Vec<String> {
+pub(crate) fn home_dir_forms(cwd: &str, home: &str) -> Vec<String> {
     let home_dir = jsp::resolve(cwd, &[home]);
     let mut forms = vec![home_dir.clone()];
     if let Ok(real) = std::fs::canonicalize(&home_dir) {
@@ -1858,19 +1874,25 @@ fn check_font_stack(
     )]
 }
 
-re!(SLASH_WS_RE, format!("{WS}*/{WS}*"));
-
 /// JS: design-system.mjs#extractRadiusTokens
+/// A function is not a literal radius and is dropped whole, so calc()/min()
+/// operands are never judged (#1168); var() still yields its fallback (#687).
 pub fn extract_radius_tokens(value: &str) -> Vec<String> {
-    let replaced = SLASH_WS_RE.replace_all(value, " ");
-    WS_RUN_RE
-        .split(&replaced)
-        // JS-PARITY: extractRadiusTokens strips a trailing `)+` (regex /\)+$/)
-        // after trim so a var() fallback's closing paren (`8px)`) is not parsed
-        // as unitless 8rem. (upstream 1bcdf80f / #687)
-        .map(|t| js::trim(t).trim_end_matches(')').to_string())
-        .filter(|t| !t.is_empty())
-        .collect()
+    let mut tokens = Vec::new();
+    let value = IMPORTANT_TAIL_RE.replace(value, "");
+    for part in split_top_level(&value, |ch| js::is_js_whitespace(ch) || ch == '/') {
+        let is_var = part
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("var("));
+        if is_var && part.ends_with(')') {
+            if let Some((_, fallback)) = part[4..part.len() - 1].split_once(',') {
+                tokens.extend(extract_radius_tokens(fallback));
+            }
+        } else if !part.is_empty() && !part.contains(['(', ')']) {
+            tokens.push(part);
+        }
+    }
+    tokens
 }
 
 fn check_radius_value(
@@ -1931,6 +1953,232 @@ fn check_font_size_value(
     )]
 }
 
+/// Tracks whether the current byte offset on a line sits inside an open inline HTML
+/// `style="..."`, `style='...'`, `style=\"...\"`, or `style=\'...'` attribute. Advances
+/// monotonically so scanning many declarations on one line stays linear in line length.
+struct InlineStyleTracker<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    active: Option<&'static [u8]>,
+}
+
+impl<'a> InlineStyleTracker<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            bytes: line.as_bytes(),
+            pos: 0,
+            active: None,
+        }
+    }
+
+    fn delim_at(&mut self, target: usize) -> Option<&'static [u8]> {
+        let limit = target.min(self.bytes.len());
+        while self.pos < limit {
+            if let Some(delim) = self.active {
+                if delim.len() == 1
+                    && self.bytes[self.pos] == b'\\'
+                    && self.pos + 1 < limit
+                    && self.bytes[self.pos + 1] < 0x80
+                {
+                    self.pos += 2;
+                    continue;
+                }
+                if self.bytes[self.pos..limit].starts_with(delim) {
+                    self.active = None;
+                    self.pos += delim.len();
+                    continue;
+                }
+                if self.bytes[self.pos] == b'>' {
+                    self.active = None;
+                }
+                self.pos += 1;
+                continue;
+            }
+            let i = self.pos;
+            let boundary_ok = i == 0
+                || !(self.bytes[i - 1].is_ascii_alphanumeric()
+                    || self.bytes[i - 1] == b'_'
+                    || self.bytes[i - 1] == b'-');
+            if boundary_ok
+                && i + 5 <= limit
+                && self.bytes[i..i + 5].eq_ignore_ascii_case(b"style")
+            {
+                let mut j = i + 5;
+                while j < limit && self.bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < limit && self.bytes[j] == b'=' {
+                    j += 1;
+                    while j < limit && self.bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let delim: Option<&'static [u8]> = if self.bytes[j..limit].starts_with(b"\\\"") {
+                        Some(b"\\\"")
+                    } else if self.bytes[j..limit].starts_with(b"\\'") {
+                        Some(b"\\'")
+                    } else if self.bytes[j..limit].starts_with(b"\"") {
+                        Some(b"\"")
+                    } else if self.bytes[j..limit].starts_with(b"'") {
+                        Some(b"'")
+                    } else {
+                        None
+                    };
+                    if let Some(d) = delim {
+                        self.active = Some(d);
+                        self.pos = j + d.len();
+                        continue;
+                    }
+                }
+            }
+            self.pos += 1;
+        }
+        self.active
+    }
+}
+
+fn continues_dynamically_after_quote(after_quote: &[u8]) -> bool {
+    let mut k = 0;
+    while k < after_quote.len() && after_quote[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    after_quote.get(k) == Some(&b'+') || after_quote[k..].starts_with(b"||")
+}
+
+fn has_closing_css_quote(after_open: &[u8], quote: u8, style_delim: Option<&[u8]>) -> bool {
+    let mut i = 0;
+    while i < after_open.len() {
+        if let Some(delim) = style_delim {
+            if after_open[i..].starts_with(delim) {
+                return false;
+            }
+        }
+        let b = after_open[i];
+        if b == b'\\' {
+            if i + 1 < after_open.len() && after_open[i + 1] < 0x80 {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            return true;
+        }
+        if matches!(b, b'<' | b'>' | b'`' | b'\n') {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extract a CSS declaration value starting at `value_start` on `line`, stopping at CSS
+/// terminators (`;`, `}`, `\n`), HTML/template boundaries (`<`, `>`, `` ` ``), and enclosing
+/// inline `style="..."` / `style='...'` attribute or string quotes, while preserving quoted
+/// `font-family` names when `allow_quotes` is true. Returns `""` if a closing quote is
+/// immediately followed by JS string concatenation (`+`) or fallback (`||`).
+fn extract_css_decl_value<'a>(
+    line: &'a str,
+    style_delim: Option<&[u8]>,
+    value_start: usize,
+    allow_quotes: bool,
+) -> &'a str {
+    let rest = &line[value_start..];
+    let bytes = rest.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut at_item_start = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] < 0x80 {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+                at_item_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(delim) = style_delim {
+            if delim.len() == 1 && b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] < 0x80 {
+                i += 2;
+                continue;
+            }
+            if bytes[i..].starts_with(delim) {
+                if continues_dynamically_after_quote(&bytes[i + delim.len()..]) {
+                    return "";
+                }
+                break;
+            }
+        }
+        if matches!(b, b';' | b'}' | b'\n' | b'<' | b'>' | b'`') {
+            break;
+        }
+        if !allow_quotes {
+            let quote_len = if bytes[i..].starts_with(b"\\\"") || bytes[i..].starts_with(b"\\'") {
+                2
+            } else if matches!(b, b'"' | b'\'') {
+                1
+            } else {
+                0
+            };
+            if quote_len > 0 {
+                if continues_dynamically_after_quote(&bytes[i + quote_len..]) {
+                    return "";
+                }
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"\\\"") || bytes[i..].starts_with(b"\\'") {
+            if !at_item_start {
+                if continues_dynamically_after_quote(&bytes[i + 2..]) {
+                    return "";
+                }
+                break;
+            }
+            let esc = &bytes[i..i + 2];
+            let tail = &bytes[i + 2..];
+            if let Some(rel_end) = tail.windows(2).position(|w| w == esc) {
+                if !tail[..rel_end]
+                    .iter()
+                    .any(|&c| matches!(c, b'<' | b'>' | b'`' | b'\n'))
+                {
+                    i += 2 + rel_end + 2;
+                    at_item_start = false;
+                    continue;
+                }
+            }
+            if continues_dynamically_after_quote(&bytes[i + 2..]) {
+                return "";
+            }
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            if at_item_start && has_closing_css_quote(&bytes[i + 1..], b, style_delim) {
+                in_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if continues_dynamically_after_quote(&bytes[i + 1..]) {
+                return "";
+            }
+            break;
+        }
+        if b == b',' {
+            at_item_start = true;
+        } else if !b.is_ascii_whitespace() {
+            at_item_start = false;
+        }
+        i += 1;
+    }
+    &rest[..i]
+}
+
 /// JS: design-system.mjs#checkSourceDesignSystem
 pub fn check_source_design_system(
     content: &str,
@@ -1947,9 +2195,12 @@ pub fn check_source_design_system(
             continue;
         }
         if ds.has_fonts {
-            for m in FONT_DECL_RE.captures_iter(line) {
+            let mut tracker = InlineStyleTracker::new(line);
+            for m in FONT_DECL_RE.find_iter(line) {
+                let delim = tracker.delim_at(m.start());
+                let value = extract_css_decl_value(line, delim, m.end(), true);
                 findings.extend(check_font_stack(
-                    &m[1],
+                    value,
                     file_path,
                     line_num,
                     ds,
@@ -2007,9 +2258,12 @@ pub fn check_source_design_system(
             }
         }
         if ds.has_radii {
-            for m in BORDER_RADIUS_RE.captures_iter(line) {
+            let mut tracker = InlineStyleTracker::new(line);
+            for m in BORDER_RADIUS_RE.find_iter(line) {
+                let delim = tracker.delim_at(m.start());
+                let value = extract_css_decl_value(line, delim, m.end(), false);
                 findings.extend(check_radius_value(
-                    &m[1],
+                    value,
                     file_path,
                     line_num,
                     ds,
@@ -2027,9 +2281,12 @@ pub fn check_source_design_system(
             }
         }
         if ds.has_font_sizes {
-            for m in FONT_SIZE_DECL_RE.captures_iter(line) {
+            let mut tracker = InlineStyleTracker::new(line);
+            for m in FONT_SIZE_DECL_RE.find_iter(line) {
+                let delim = tracker.delim_at(m.start());
+                let value = extract_css_decl_value(line, delim, m.end(), false);
                 findings.extend(check_font_size_value(
-                    &m[1],
+                    value,
                     file_path,
                     line_num,
                     ds,
@@ -2679,10 +2936,154 @@ mod tests {
         );
     }
 
+    // #1168: operands of calc()/min()/max()/clamp() are not literal radii.
+    #[test]
+    fn math_function_radius_operands_are_not_judged() {
+        let md = "---\nrounded:\n  md: \"8px\"\n---\nbody";
+        let fm = parse_frontmatter(md).unwrap();
+        let ds = normalize_design_system(Some(&fm), None, None, None, false);
+        let css = ".a {\n  border-radius: calc(var(--radius) * 2);\n}\n.b {\n  border-radius: min(12px, 2vw);\n}\n.c {\n  border-radius: 18px clamp(4px, 1vw, 40px);\n}\n.d {\n  border-radius: -webkit-calc(8px * 2);\n}\n.e {\n  border-radius: var(--r, 20px)!important;\n}\n";
+        let f = check_source_design_system(css, "/tmp/radius-math.css", Some(&ds));
+        let got: Vec<(String, Option<String>)> = f
+            .iter()
+            .map(|item| {
+                (
+                    item.antipattern.clone(),
+                    item.extras.get("ignoreValue").and_then(|v| v.as_str().map(String::from)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("design-system-radius".to_string(), Some("18px".to_string())),
+                ("design-system-radius".to_string(), Some("20px".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_style_declarations_in_html_strings_stop_at_attribute_quote() {
+        let md = "---\ntypography:\n  body:\n    fontFamily: \"Plus Jakarta Sans, sans-serif\"\n  scale:\n    sm: \"12px\"\nrounded:\n  sm: \"3px\"\n  md: \"8px\"\n---\nbody";
+        let fm = parse_frontmatter(md).unwrap();
+        let ds = normalize_design_system(Some(&fm), None, None, None, false);
+
+        // Mirrors HTML template strings with trailing inline declarations (no trailing semicolon
+        // before the closing style attribute quote), including curly punctuation in neighboring text.
+        let ts = r##"export const CHECKS = [
+  {
+    description: 'Each card’s excerpt opens with its own title.',
+    visual: `<div style="width:240px;box-sizing:border-box;background:#fff;border-radius:8px;font-family:system-ui,sans-serif"><div style="height:88px;border-radius:3px"><div style="font-size:12px">Meet the team</div></div></div>`,
+  },
+  {
+    visual: `<div style="font-family:'Plus Jakarta Sans',sans-serif"><div style="height:40px">Allowed quoted</div></div>`,
+  },
+  {
+    visual: `<div style='font-family:"Plus Jakarta Sans",sans-serif'><div style='height:40px'>Allowed double-quoted</div></div>`,
+  },
+  {
+    visual: "<div style=\"width:240px;font-family:system-ui,sans-serif\"><div style=\"height:88px\">Escaped</div></div>",
+  },
+  {
+    visual: `<div style="
+      font-family: system-ui, sans-serif"><div style="height:88px">Multiline</div></div>`,
+  },
+];"##;
+        let findings = check_source_design_system(ts, "src/running-app-checks.ts", Some(&ds));
+        assert!(
+            findings.is_empty(),
+            "inline style declarations should stop at attribute quotes: {findings:?}"
+        );
+
+        // Off-system values on the same line (including after an allowed inline font-family)
+        // must still be caught with clean, uncorrupted ignoreValues.
+        let bad = r##"const a = `<div style="font-family:system-ui,sans-serif"><div style="font-family:Inter"><div style="border-radius:11px"><div style="font-size:15px">Hi</div></div></div></div>`;
+const b = `<div style='font-family:"Roboto",sans-serif'><div style='height:10px'>Hi</div></div>`;"##;
+        let bad_findings = check_source_design_system(bad, "src/bad.ts", Some(&ds));
+        let got: Vec<(String, String)> = bad_findings
+            .iter()
+            .map(|f| {
+                (
+                    f.antipattern.clone(),
+                    f.extras
+                        .get("ignoreValue")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("design-system-font".to_string(), "Inter".to_string()),
+                ("design-system-radius".to_string(), "11px".to_string()),
+                ("design-system-font-size".to_string(), "15px".to_string()),
+                ("design-system-font".to_string(), "Roboto".to_string()),
+            ]
+        );
+        // Dynamic string concatenations must still be skipped rather than checking a partial prefix.
+        let dynamic = r##"const f = 'font-family: Brand ' + variant + ';';
+const r = "border-radius: 12" + unit;
+const s = 'font-size: 14' + unit;"##;
+        assert!(
+            check_source_design_system(dynamic, "src/dynamic.ts", Some(&ds)).is_empty(),
+            "dynamic string concatenations should not produce partial-value findings"
+        );
+    }
+
     #[test]
     fn yaml_scalars() {
         assert_eq!(parse_scalar("\"a\\\"b\""), Value::String("a\"b".into()));
         assert_eq!(parse_scalar("'it''s'"), Value::String("it's".into()));
         assert_eq!(js_string(&parse_scalar("007")), "7");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loaded_design_survives_removal_before_sidecar_read_finishes() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "impeccable-ds-single-read-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".impeccable")).unwrap();
+        let design_md = "---\ntypography:\n  body:\n    fontFamily: \"Palatino, Georgia, serif\"\n---\n# Project A Design System\n";
+        let design = dir.join("DESIGN.md");
+        std::fs::write(&design, design_md).unwrap();
+        let sidecar = dir.join(".impeccable/design.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&sidecar)
+            .status()
+            .unwrap()
+            .success());
+        let (done, completed) = std::sync::mpsc::channel();
+        let design_for_thread = design.clone();
+        let sidecar_for_thread = sidecar.clone();
+        let writer = std::thread::spawn(move || {
+            let mut pipe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(sidecar_for_thread)
+                .unwrap();
+            std::fs::remove_file(design_for_thread).unwrap();
+            let stamp = impeccable_common::design_fingerprint::fingerprint(design_md.as_bytes());
+            write!(
+                pipe,
+                "{}",
+                serde_json::json!({"schemaVersion": 2, "designMdFingerprint": stamp})
+            )
+            .unwrap();
+            done.send(()).unwrap();
+        });
+        let result = load_design_system_for_cwd(dir.to_str().unwrap());
+        completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader must consume the sidecar");
+        writer.join().unwrap();
+        let ds = result.expect("single read must not discard the loaded design system");
+        assert!(ds.has_fonts);
+        assert!(!ds.md_newer_than_json);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

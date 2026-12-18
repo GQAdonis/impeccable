@@ -28,6 +28,8 @@ pub const SCANNABLE_EXTENSIONS: &[&str] = &[
     ".tsx",
     ".js",
     ".ts",
+    ".mjs",
+    ".cjs",
     ".vue",
     ".svelte",
     ".astro",
@@ -42,7 +44,7 @@ pub fn has_scannable_extension(filename: &str) -> bool {
 }
 
 /// Built-in scannable extensions plus configured suffix matches (#822).
-fn has_scannable_extension_with(filename: &str, extra_exts: &[ExtensionEntry]) -> bool {
+pub fn has_scannable_extension_with(filename: &str, extra_exts: &[ExtensionEntry]) -> bool {
     let lower = impeccable_core::js::to_lower_case(filename);
     if SCANNABLE_EXTENSIONS.contains(&jsp::extname(&lower).as_str()) {
         return true;
@@ -53,6 +55,18 @@ fn has_scannable_extension_with(filename: &str, extra_exts: &[ExtensionEntry]) -
         }
     }
     match_configured_extension(filename, extra_exts).is_some()
+}
+
+// JS: GENERATED_PATH (case-insensitive). Build output, declaration files,
+// minified bundles, lockfiles and Impeccable's own throwaway files under
+// .impeccable/ (comps, snapshots): the hook and `detect --changed` skip them.
+re!(
+    GENERATED_PATH_RE,
+    r"(?i)(?:\.generated\.[a-z]+$|\.d\.ts$|\.min\.[a-z]+$|[/\\]node_modules[/\\]|[/\\]generated[/\\]|[/\\](?:dist|build|out|\.next|\.cache|coverage|\.impeccable)[/\\]|[/\\]?[^/\\]+\.lock(?:\.json)?$)"
+);
+
+pub fn is_generated_path(p: &str) -> bool {
+    GENERATED_PATH_RE.is_match(p)
 }
 
 /// `HTML_EXTENSIONS.has(path.extname(filePath).toLowerCase())`.
@@ -82,6 +96,18 @@ pub fn walk_dir_reporting(
     extra_exts: &[ExtensionEntry],
     on_read_error: &mut dyn FnMut(&str, &std::io::Error),
 ) -> Vec<String> {
+    walk_dir_reporting_with_exts(dir, extra_exts, &mut |_| None, on_read_error)
+}
+
+/// Like [`walk_dir_reporting`], but when a subdirectory holds its own
+/// `.impeccable` or `.git` boundary, calls `resolve_dir_exts` so custom
+/// `detector.extensions` declared in nested projects are honored during the walk.
+pub fn walk_dir_reporting_with_exts(
+    dir: &str,
+    extra_exts: &[ExtensionEntry],
+    resolve_dir_exts: &mut dyn FnMut(&str) -> Option<Vec<ExtensionEntry>>,
+    on_read_error: &mut dyn FnMut(&str, &std::io::Error),
+) -> Vec<String> {
     let mut files = Vec::new();
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -91,14 +117,24 @@ pub fn walk_dir_reporting(
         }
     };
     let mut entries: Vec<(String, bool)> = Vec::new();
+    let mut has_boundary = false;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // `withFileTypes` reports the entry's own type: a symlink is neither a
         // directory nor a file, so Node skips it in the directory branch and
         // treats it as a candidate file when its name has a scannable ext.
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if name == ".impeccable" || name == ".git" {
+            has_boundary = true;
+        }
         entries.push((name, is_dir));
     }
+    let resolved_exts = if has_boundary {
+        resolve_dir_exts(dir)
+    } else {
+        None
+    };
+    let active_exts = resolved_exts.as_deref().unwrap_or(extra_exts);
     // Node's readdir returns entries in the order libuv's scandir yields,
     // which on macOS/Linux is sorted by name for the common filesystems.
     entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -111,8 +147,13 @@ pub fn walk_dir_reporting(
         }
         let full = jsp::join(&[dir, &name]);
         if is_dir {
-            files.extend(walk_dir_reporting(&full, extra_exts, on_read_error));
-        } else if has_scannable_extension_with(&name, extra_exts) {
+            files.extend(walk_dir_reporting_with_exts(
+                &full,
+                active_exts,
+                resolve_dir_exts,
+                on_read_error,
+            ));
+        } else if has_scannable_extension_with(&name, active_exts) {
             files.push(full);
         }
     }
@@ -175,13 +216,16 @@ pub fn build_import_graph_reporting(
 ) -> Vec<(String, Vec<String>)> {
     let mut graph = Vec::new();
     for file in files {
-        let content = match std::fs::read_to_string(file) {
+        let bytes = match std::fs::read(file) {
             Ok(c) => c,
             Err(e) => {
                 on_read_error(file, &e);
                 continue;
             }
         };
+        // Import discovery must not reject bytes the static HTML engine
+        // accepts. Actual filesystem errors still prevent the file's scan.
+        let content = String::from_utf8_lossy(&bytes);
         let dir = jsp::dirname(file);
         let mut imports: Vec<String> = Vec::new();
         for pattern in IMPORT_SPECIFIER_PATTERNS.iter() {

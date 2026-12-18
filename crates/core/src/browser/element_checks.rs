@@ -114,10 +114,12 @@ pub fn is_status_context_element(dom: &dyn Dom, el: ElId) -> bool {
 
 pub const SIDES: [&str; 4] = ["Top", "Right", "Bottom", "Left"];
 
-/// JS: checks.mjs#checkElementBordersDOM(el)
+/// JS: checks.mjs#checkElementBordersDOM(el). A left or right bar is read
+/// on any tag ([`crate::checks::side_bar`]); every other border finding keeps
+/// [`check_borders`]'s tag exemptions.
 pub fn check_element_borders_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
     let tag = tag_lower(dom, el);
-    if BORDER_SAFE_TAGS.contains(&tag.as_str()) {
+    if !crate::checks::side_bar::side_bar_tag(&tag) {
         return Vec::new();
     }
     let rect = dom.rect(el);
@@ -141,7 +143,7 @@ pub fn check_element_borders_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
     } else {
         None
     };
-    let mut hits = check_borders(
+    let mut hits = crate::checks::side_bar::check_borders_with_side_bars(
         &tag,
         &Sides {
             top: widths[0],
@@ -161,13 +163,20 @@ pub fn check_element_borders_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
             status_context: is_status_context_element(dom, el),
             tab_context: is_tab_context_element(dom, el),
             corners,
+            // `parse_radius_corners` keeps the horizontal radii only, so an
+            // elliptical corner (`50% / 4px`) leaves the circle test unread.
+            box_size: (!radius_value.contains('/')).then_some([rect.width, rect.height]),
         },
     );
     // A side-tab is a card of text with a coloured edge; a card a visitor
     // cannot see (in a tab pane at opacity 0, a slide parked off its track)
     // shows no edge. Asked only once the border path has reported.
-    if hits.iter().any(|h| h.id == "side-tab") && crate::browser::painted::unpainted_text_box(dom, el).is_some() {
-        hits.retain(|h| h.id != "side-tab");
+    // The same holds for an accent band across a rounded card's top or
+    // bottom (revenpages.fr's mega-menu panel at opacity 0, visibility
+    // hidden, observations-1010 row 17).
+    let edge_rule = |h: &RuleHit| h.id == "side-tab" || h.id == "border-accent-on-rounded";
+    if hits.iter().any(edge_rule) && crate::browser::painted::unpainted_text_box(dom, el).is_some() {
+        hits.retain(|h| !edge_rule(h));
     }
     hits
 }
@@ -343,7 +352,7 @@ fn rendered_for_browser_rule(dom: &dyn Dom, el: ElId, aria: bool) -> bool {
         if js::to_lower_case(&dom.style(c, "contentVisibility")) == "hidden" {
             return false;
         }
-        cur = dom.parent(c);
+        cur = super::dom::composed_parent(dom, c);
     }
     true
 }
@@ -363,7 +372,7 @@ pub fn effective_opacity_dom(dom: &dyn Dom, el: ElId) -> f64 {
         if o <= 0.02 {
             return 0.0;
         }
-        cur = dom.parent(c);
+        cur = super::dom::composed_parent(dom, c);
     }
     o
 }
@@ -402,25 +411,39 @@ re!(
     )
 );
 
-/// JS: checks.mjs#checkElementPseudoStripeDOM(el)
+/// Whether a tag and its context take the older top and bottom band
+/// reading: not a tag whose borders are its own convention, not inside a
+/// nav, quote or code block, not a tab or selected item.
+fn band_context(dom: &dyn Dom, el: ElId, tag: &str) -> bool {
+    !(BORDER_SAFE_TAGS.contains(&tag) || tag == "summary" || tag == "table")
+        && closest_or_none(dom, el, "nav, blockquote, pre").is_none()
+        && !is_tab_context_element(dom, el)
+        && !["data-state", "data-status"]
+            .iter()
+            .any(|a| dom.attr(el, a).is_some_and(|v| crate::checks::row_stripe::is_selection_state_value(&v)))
+        && !class_attr(dom, el)
+            .split_whitespace()
+            .any(|c| crate::checks::css_scan::selector_is_state_indicator(&format!(".{c}")))
+}
+
+/// Whether the element's own corners round it at all.
+fn element_rounds(dom: &dyn Dom, el: ElId, width: f64) -> bool {
+    crate::checks::side_bar::corners_round(parse_radius_corners(Some(&dom.style(el, "borderRadius")), width).as_ref())
+}
+
+/// JS: checks.mjs#checkElementPseudoStripeDOM(el). A bar down the left or
+/// right edge is read on any tag in any state ([`crate::checks::side_bar`]);
+/// a band across the top or bottom keeps the rounded-card gate.
 pub fn check_element_pseudo_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
     let tag = tag_lower(dom, el);
-    if BORDER_SAFE_TAGS.contains(&tag.as_str()) || tag == "summary" {
-        return Vec::new();
-    }
-    if closest_or_none(dom, el, "nav, blockquote, pre").is_some() {
-        return Vec::new();
-    }
-    if !is_rendered_for_browser_rule(dom, el) {
+    if !crate::checks::side_bar::side_bar_tag(&tag) || !is_rendered_for_browser_rule(dom, el) {
         return Vec::new();
     }
     let rect = dom.rect(el);
     if rect.width < 40.0 || rect.height < 20.0 {
         return Vec::new();
     }
-    if is_tab_context_element(dom, el) {
-        return Vec::new();
-    }
+    let bands = band_context(dom, el, &tag);
     let mut findings = Vec::new();
     for which in PSEUDOS {
         if !pseudo_present(dom, el, which) {
@@ -445,10 +468,19 @@ pub fn check_element_pseudo_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> 
         let top = parse_float(&pseudo_str(dom, el, which, "top"));
         let bottom = parse_float(&pseudo_str(dom, el, which, "bottom"));
         let hugs = |v: f64| v.is_finite() && v >= -2.0 && v <= 2.0;
+        let Some(bg) = parse_rgb_or_any(&pseudo_str(dom, el, which, "backgroundColor")) else {
+            continue;
+        };
+        if bg.alpha_or_one() < 0.1 {
+            continue;
+        }
 
         let mut edge: Option<&str> = None;
         let mut thickness = 0.0;
-        if w >= 3.0 && w <= 12.0 && h >= rect.height - 44.0 && h >= rect.height * 0.5 {
+        if (1.0..=crate::checks::side_bar::SIDE_BAR_MAX_PX).contains(&w)
+            && h >= rect.height - 44.0
+            && h >= rect.height * 0.5
+        {
             edge = if hugs(left) {
                 Some("left")
             } else if hugs(right) {
@@ -457,8 +489,12 @@ pub fn check_element_pseudo_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> 
                 None
             };
             thickness = w;
+            if edge.is_some() && !crate::checks::side_bar::side_bar_stands(w, element_rounds(dom, el, rect.width)) {
+                continue;
+            }
         }
         if edge.is_none()
+            && bands
             && h >= 3.0
             && h <= 12.0
             && w >= rect.width - 44.0
@@ -475,30 +511,15 @@ pub fn check_element_pseudo_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> 
                 };
                 thickness = h;
             }
+            // A band along the top or bottom is the card tell only on a
+            // rounded card (r6-t2-side-tab-bands), in an accent colour.
+            let side_index = if edge == Some("top") { 0 } else { 2 };
+            let corners = parse_radius_corners(Some(&dom.style(el, "borderRadius")), rect.width);
+            if edge.is_some() && (!is_rounded_away_from_side(corners.as_ref(), side_index) || spread(&bg) < 30.0) {
+                continue;
+            }
         }
         let Some(edge) = edge else { continue };
-        // A stripe painted along any edge is the card tell only on a rounded
-        // card, the same gate the border path applies (left and right by the
-        // rounded-card decision, top and bottom by r6-t2-side-tab-bands).
-        let side_index = match edge {
-            "top" => 0,
-            "right" => 1,
-            "bottom" => 2,
-            _ => 3,
-        };
-        let corners = parse_radius_corners(Some(&dom.style(el, "borderRadius")), rect.width);
-        if !is_rounded_away_from_side(corners.as_ref(), side_index) {
-            continue;
-        }
-        let Some(bg) = parse_rgb_or_any(&pseudo_str(dom, el, which, "backgroundColor")) else {
-            continue;
-        };
-        if bg.alpha_or_one() < 0.1 {
-            continue;
-        }
-        if spread(&bg) < 30.0 {
-            continue;
-        }
         findings.push(RuleHit::new(
             "side-tab",
             format!(
@@ -516,33 +537,62 @@ pub fn check_element_pseudo_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> 
 /// A table row or cell, by tag or ARIA role.
 const ROW_OR_CELL: &str = "tr, td, th, [role=\"row\"], [role=\"cell\"], [role=\"gridcell\"], [role=\"rowheader\"]";
 
+/// A side border on a table row or cell that reads as a stripe, off the
+/// computed sides: `(thickness, edge, alone)`, `alone` when no other side is
+/// drawn. A box drawn top and bottom too is a frame. A row or cell that is
+/// not a table part (`[role=row]`, `.row`) is the borders check's.
+fn row_border_stripe(dom: &dyn Dom, el: ElId, tag: &str) -> Option<(f64, &'static str, bool)> {
+    if crate::checks::side_bar::side_bar_tag(tag) {
+        return None;
+    }
+    let mut sides = [0.0; 4];
+    let mut drawn = [false; 4];
+    for (i, s) in SIDES.iter().enumerate() {
+        let width = style_px(dom, el, &format!("border{s}Width"));
+        let style = dom.style(el, &format!("border{s}Style"));
+        let colour = parse_rgb_or_any(&dom.style(el, &format!("border{s}Color")));
+        sides[i] = width;
+        drawn[i] = width > 0.0
+            && !matches!(style.as_str(), "" | "none" | "hidden")
+            && colour.is_some_and(|c| c.alpha_or_one() >= 0.1);
+    }
+    if drawn[0] && drawn[2] {
+        return None;
+    }
+    [(3, "left"), (1, "right")].into_iter().find_map(|(i, edge)| {
+        (drawn[i] && (2.0..=6.0).contains(&sides[i]))
+            .then(|| (sides[i], edge, drawn.iter().filter(|&&d| d).count() == 1))
+    })
+}
+
 /// A side stripe painted with an inset box-shadow, read off the computed
-/// shadow: one inset layer, no blur or spread, offset along one axis only,
-/// in an accent colour. On a table row or cell it is a side tab whatever its
-/// corners (2-6px, left or right: the stylesheet scan's band for rows); on
-/// anything else it is the card tell on a card rounded away from it (3-12px,
-/// any edge), the gate every other stripe form passes. A selected or current
-/// row's stripe marks the selection and stays silent.
+/// shadow: one inset layer, no blur or spread, offset along one axis only.
+/// Down the left or right of any box it is a side bar
+/// ([`crate::checks::side_bar`]), whatever its state or colour. On a table
+/// row or cell it is read the way the stylesheet scan reads rows (2-6px,
+/// when the row styles a state or the cell paints nothing but the stripe),
+/// a side border there too. Across the top or bottom it is the card tell
+/// only in an accent on a card rounded away from it (3-12px).
 pub fn check_element_inset_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
     let shadow = dom.style(el, "boxShadow");
-    if shadow.is_empty() || shadow == "none" || !shadow.contains("inset") {
+    let inset = shadow.contains("inset");
+    if !inset && style_px(dom, el, "borderLeftWidth") == 0.0 && style_px(dom, el, "borderRightWidth") == 0.0 {
         return Vec::new();
     }
     // A row by class only (`.row-card`) that is rounded is a card, as the
-    // stylesheet scan leaves it to the card scans.
+    // stylesheet scan leaves it to the side bar scan.
     let row = matches_or_false(dom, el, ROW_OR_CELL)
         || (class_attr(dom, el)
             .split_whitespace()
             .any(|c| crate::checks::row_stripe::is_row_or_cell_selector(&format!(".{c}")))
             && !parse_radius_corners(Some(&dom.style(el, "borderRadius")), dom.rect(el).width)
                 .is_some_and(|c| [c.top_left, c.top_right, c.bottom_right, c.bottom_left].iter().any(|r| *r > 0.0)));
-    let tag = tag_lower(dom, el);
-    if !row && (BORDER_SAFE_TAGS.contains(&tag.as_str()) || tag == "table" || tag == "summary") {
+    // A side border off a row is the borders check's to read.
+    if !inset && !row {
         return Vec::new();
     }
-    // A row's own selection is read below; an `.active` pane around a table
-    // is not a tab.
-    if closest_or_none(dom, el, "nav, blockquote, pre").is_some() || (!row && is_tab_context_element(dom, el)) {
+    let tag = tag_lower(dom, el);
+    if !row && !crate::checks::side_bar::side_bar_tag(&tag) {
         return Vec::new();
     }
     if !is_rendered_for_browser_rule(dom, el) {
@@ -552,120 +602,168 @@ pub fn check_element_inset_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
     if rect.width <= 40.0 || rect.height < 16.0 {
         return Vec::new();
     }
-    // The row an element sits in, by tag, role or a row-named class, and
-    // the cells between: a cell or a cell-named wrapper does not end the walk.
-    let hosts: Vec<ElId> = {
-        let mut cells = Vec::new();
-        let mut at = dom.parent(el);
-        loop {
-            match at {
-                Some(e) if tag_lower(dom, e) == "body" => break,
-                Some(e)
-                    if matches_or_false(dom, e, "tr, [role=\"row\"]")
-                        || class_attr(dom, e)
-                            .split_whitespace()
-                            .any(crate::checks::row_stripe::class_names_only_a_row) =>
-                {
-                    cells.push(e);
-                    break;
-                }
-                Some(e) => {
-                    if matches_or_false(dom, e, ROW_OR_CELL)
-                        || class_attr(dom, e)
-                            .split_whitespace()
-                            .any(|c| crate::checks::row_stripe::is_row_or_cell_selector(&format!(".{c}")))
+    let detail = if row {
+        // The row an element sits in, by tag, role or a row-named class, and
+        // the cells between: a cell or a cell-named wrapper does not end the walk.
+        let hosts: Vec<ElId> = {
+            let mut cells = Vec::new();
+            let mut at = dom.parent(el);
+            loop {
+                match at {
+                    Some(e) if tag_lower(dom, e) == "body" => break,
+                    Some(e)
+                        if matches_or_false(dom, e, "tr, [role=\"row\"]")
+                            || class_attr(dom, e)
+                                .split_whitespace()
+                                .any(crate::checks::row_stripe::class_names_only_a_row) =>
                     {
                         cells.push(e);
+                        break;
                     }
-                    at = dom.parent(e);
+                    Some(e) => {
+                        if matches_or_false(dom, e, ROW_OR_CELL)
+                            || class_attr(dom, e)
+                                .split_whitespace()
+                                .any(|c| crate::checks::row_stripe::is_row_or_cell_selector(&format!(".{c}")))
+                        {
+                            cells.push(e);
+                        }
+                        at = dom.parent(e);
+                    }
+                    None => break,
                 }
-                None => break,
             }
-        }
-        cells
-    };
-    // A selected or current item's stripe marks the selection, on a row or
-    // a card alike.
-    let state_selects = |e: ElId| {
-        ["data-state", "data-status"]
-            .iter()
-            .any(|a| dom.attr(e, a).is_some_and(|v| crate::checks::row_stripe::is_selection_state_value(&v)))
-    };
-    let selected = |e: ElId| {
-        state_selects(e)
-            || dom.attr(e, "aria-selected").is_some_and(|v| v == "true")
-            || dom.attr(e, "aria-current").is_some_and(|v| v != "false")
-            || class_attr(dom, e)
-                .split_whitespace()
-                .any(|c| crate::checks::css_scan::selector_is_state_indicator(&format!(".{c}")))
-    };
-    if selected(el) || (row && hosts.iter().any(|&e| selected(e))) {
-        return Vec::new();
-    }
-    if row {
-        // The row's state, or a cell that paints nothing but the stripe, as
-        // the stylesheet scan asks: a shaded cell with an edge is a column.
-        let status = |e: ElId| {
-            ["data-state", "data-status"].iter().any(|a| dom.attr(e, a).is_some()) && !state_selects(e)
+            cells
+        };
+        // The row's state (a status, a selection, the current item), or a
+        // cell that paints nothing but the stripe, as the stylesheet scan
+        // asks: a shaded cell with an edge is a column.
+        let state = |e: ElId| {
+            ["data-state", "data-status"].iter().any(|a| dom.attr(e, a).is_some())
                 || dom.attr(e, "aria-invalid").is_some_and(|v| v == "true")
+                || dom.attr(e, "aria-selected").is_some_and(|v| v == "true")
+                || dom.attr(e, "aria-current").is_some_and(|v| v != "false")
                 || class_attr(dom, e).split_whitespace().any(|c| {
-                    crate::checks::row_stripe::selector_has_status_marker(&format!(".{c}"))
+                    let c = format!(".{c}");
+                    crate::checks::row_stripe::selector_has_status_marker(&c)
+                        || crate::checks::css_scan::selector_is_state_indicator(&c)
                 })
         };
         let bare = parse_rgb_or_any(&dom.style(el, "backgroundColor"))
-            .map_or(true, |c| c.alpha_or_one() < 0.1);
-        if !status(el) && !hosts.iter().any(|&e| status(e)) && !bare {
-            return Vec::new();
-        }
+            .map_or(true, |c| c.alpha_or_one() < 0.1)
+            && matches!(dom.style(el, "backgroundImage").as_str(), "" | "none");
+        let flagged = state(el) || hosts.iter().any(|&e| state(e));
+        // A plain cell's edge between two cells is a column rule (`td + td`):
+        // only the row's own outer edge reads as its stripe.
+        // A whole row is its own outer edge; only a cell sits between cells.
+        let whole_row = matches_or_false(dom, el, "tr, [role=\"row\"]")
+            || class_attr(dom, el).split_whitespace().any(crate::checks::row_stripe::class_names_only_a_row);
+        let outer = |edge: &str| {
+            flagged || whole_row || {
+                // Its sibling cells, by tag, role or a cell-named class.
+                let cells: Vec<ElId> = dom
+                    .parent(el)
+                    .map(|p| dom.children(p))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|&c| {
+                        matches_or_false(dom, c, ROW_OR_CELL)
+                            || class_attr(dom, c)
+                                .split_whitespace()
+                                .any(|n| crate::checks::row_stripe::is_row_or_cell_selector(&format!(".{n}")))
+                    })
+                    .collect();
+                if edge == "left" { cells.first() == Some(&el) } else { cells.last() == Some(&el) }
+            }
+        };
+        (inset && (flagged || bare))
+            .then(|| row_inset_detail(dom, el, &shadow))
+            .flatten()
+            .filter(|d| outer(if d.contains("(left edge)") { "left" } else { "right" }))
+            .or_else(|| {
+                let (thickness, edge, _) = row_border_stripe(dom, el, &tag)
+                    .filter(|&(_, edge, alone)| flagged || (bare && alone && outer(edge)))?;
+                Some(format!(
+                    "{} — border-{edge} {}px stripe on a row or cell ({edge} edge)",
+                    class_selector(dom, el),
+                    number_to_string(thickness)
+                ))
+            })
+    } else {
+        inset_stripe_detail(dom, el, &tag, &shadow, rect.width)
+    };
+    let Some(detail) = detail else { return Vec::new() };
+    if crate::browser::painted::unpainted_text_box(dom, el).is_some() {
+        return Vec::new();
     }
-    for layer in measures::parse_shadow_layers(&shadow) {
+    vec![RuleHit::new("side-tab", detail)]
+}
+
+/// The inset shadow layer that is a stripe down the left or right of a row
+/// or cell, 2-6px, as a finding's detail.
+fn row_inset_detail(dom: &dyn Dom, el: ElId, shadow: &str) -> Option<String> {
+    measures::parse_shadow_layers(shadow).into_iter().find_map(|layer| {
+        let visible = layer.color.map_or(true, |c| c.alpha_or_one() >= 0.1);
+        (layer.inset
+            && layer.blur == 0.0
+            && layer.spread == 0.0
+            && layer.y == 0.0
+            && visible
+            && (2.0..=6.0).contains(&layer.x.abs()))
+        .then(|| {
+            format!(
+                "{} — inset box-shadow {}px stripe on a row or cell ({} edge)",
+                class_selector(dom, el),
+                number_to_string(layer.x.abs()),
+                if layer.x > 0.0 { "left" } else { "right" }
+            )
+        })
+    })
+}
+
+/// The inset shadow layer that is a stripe on a box that is not a row, as a
+/// finding's detail: a side bar down the left or right, or a 3-12px band in
+/// an accent across the top or bottom of a box rounded away from it.
+fn inset_stripe_detail(dom: &dyn Dom, el: ElId, tag: &str, shadow: &str, width: f64) -> Option<String> {
+    for layer in measures::parse_shadow_layers(shadow) {
         if !layer.inset || layer.blur != 0.0 || layer.spread != 0.0 {
             continue;
         }
-        let Some(colour) = layer.color else { continue };
-        if colour.alpha_or_one() < 0.1 || spread(&colour) < 30.0 {
-            continue;
-        }
-        if row && !crate::checks::row_stripe::is_row_stripe_accent(&colour) {
-            continue;
-        }
+        let visible = layer.color.map_or(true, |c| c.alpha_or_one() >= 0.1);
         let (ax, ay) = (layer.x.abs(), layer.y.abs());
-        let (thickness, edge, side) = match (ax > 0.0, ay > 0.0) {
-            (true, false) if layer.x > 0.0 => (ax, "left", 3),
-            (true, false) => (ax, "right", 1),
-            (false, true) if layer.y > 0.0 => (ay, "top", 0),
-            (false, true) => (ay, "bottom", 2),
+        let (thickness, edge) = match (ax > 0.0, ay > 0.0) {
+            (true, false) => {
+                if !visible
+                    || ax > crate::checks::side_bar::SIDE_BAR_MAX_PX
+                    || !crate::checks::side_bar::side_bar_stands(ax, element_rounds(dom, el, width))
+                {
+                    continue;
+                }
+                (ax, if layer.x > 0.0 { "left" } else { "right" })
+            }
+            (false, true) => {
+                let Some(colour) = layer.color else { continue };
+                let side = if layer.y > 0.0 { 0 } else { 2 };
+                let corners = parse_radius_corners(Some(&dom.style(el, "borderRadius")), width);
+                if colour.alpha_or_one() < 0.1
+                    || spread(&colour) < 30.0
+                    || !(3.0..=12.0).contains(&ay)
+                    || !band_context(dom, el, tag)
+                    || !is_rounded_away_from_side(corners.as_ref(), side)
+                {
+                    continue;
+                }
+                (ay, if side == 0 { "top" } else { "bottom" })
+            }
             _ => continue,
         };
-        let detail = if row {
-            if side % 2 == 0 || !(2.0..=6.0).contains(&thickness) {
-                continue;
-            }
-            format!(
-                "{} — inset box-shadow {}px stripe on a row or cell ({edge} edge)",
-                class_selector(dom, el),
-                number_to_string(thickness)
-            )
-        } else {
-            if !(3.0..=12.0).contains(&thickness) {
-                continue;
-            }
-            let corners = parse_radius_corners(Some(&dom.style(el, "borderRadius")), rect.width);
-            if !is_rounded_away_from_side(corners.as_ref(), side) {
-                continue;
-            }
-            format!(
-                "{} — inset box-shadow {}px stripe ({edge})",
-                class_selector(dom, el),
-                number_to_string(thickness)
-            )
-        };
-        if crate::browser::painted::unpainted_text_box(dom, el).is_some() {
-            return Vec::new();
-        }
-        return vec![RuleHit::new("side-tab", detail)];
+        return Some(format!(
+            "{} — inset box-shadow {}px stripe ({edge})",
+            class_selector(dom, el),
+            number_to_string(thickness)
+        ));
     }
-    Vec::new()
+    None
 }
 
 const STRIPE_CHILD_SKIP: &str = "nav, blockquote, pre, table, button, a, select, progress, meter, [role=\"progressbar\"], [role=\"slider\"], [role=\"scrollbar\"], [role=\"separator\"], [role=\"tablist\"]";
@@ -735,6 +833,30 @@ pub fn is_stripe_heading_host(host_tag: &str) -> bool {
     matches!(host_tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
+/// Whether a positioned pseudo face is under the text it would be the
+/// ground of: untransformed, or transformed in a way that still covers the
+/// text ([`crate::browser::visual::pseudo_face_covers_after_transform`]). A
+/// face moved, scaled or turned off the text at rest (a slide-in parked at
+/// `translateX(-101%)`, `scaleX(0)` or `rotate: 90deg`) is not.
+/// `translate: 0px`, `scale: 1` and a zero `rotate` angle (`0deg`,
+/// `z 0deg`) are the identity; `scale: 0` is a face parked at nothing.
+fn pseudo_face_in_place(dom: &dyn Dom, el: ElId, which: &str, text: &Rect) -> bool {
+    let individual = |prop: &str, identity: f64| {
+        let raw = pseudo_str(dom, el, which, prop);
+        let raw = js::trim(&raw);
+        raw.is_empty() || raw == "none" || raw.split_whitespace().all(|t| parse_float(t) == identity)
+    };
+    let unrotated = {
+        let raw = pseudo_str(dom, el, which, "rotate");
+        let raw = js::trim(&raw);
+        raw.is_empty() || raw == "none" || raw.split_whitespace().last().is_some_and(|angle| parse_float(angle) == 0.0)
+    };
+    let matrix: String = pseudo_str(dom, el, which, "transform").split_whitespace().collect();
+    let untransformed = matrix.is_empty() || matrix == "none" || is_identity_matrix(&matrix);
+    (untransformed && individual("translate", 0.0) && individual("scale", 1.0) && unrotated)
+        || crate::browser::visual::pseudo_face_covers_after_transform(dom, el, which, text)
+}
+
 /// JS: checks.mjs#readPseudoSurfaceDOM(el, rect)
 pub fn read_pseudo_surface_dom(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rgba> {
     for which in PSEUDOS {
@@ -759,7 +881,18 @@ pub fn read_pseudo_surface_dom(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<R
                 n
             }
         };
-        if pseudo_str(dom, el, which, "display") == "none" || opacity < 0.9 {
+        if pseudo_str(dom, el, which, "display") == "none"
+            || pseudo_str(dom, el, which, "visibility") == "hidden"
+            || opacity < 0.9
+        {
+            continue;
+        }
+        // A sweep face parked off the box (aproov.es's secondary button keeps
+        // its green `::before` a full width to the left, inside
+        // `overflow: hidden`, until hover) is not the ground at rest, as
+        // [`read_pseudo_gradient_face`] reads it (observations-1010 row 8).
+        // A centred, tilted or slightly scaled chip still under the text is.
+        if !pseudo_face_in_place(dom, el, which, &dom.direct_text_rect(el).unwrap_or(*rect)) {
             continue;
         }
         let w = pseudo_px(dom, el, which, "width");
@@ -850,25 +983,7 @@ pub(crate) fn read_pseudo_gradient_face(
         {
             continue;
         }
-        // A face moved, scaled or turned at rest (a slide-in parked at
-        // `translateX(-101%)`, `scaleX(0)` or `rotate: 90deg`) may not be
-        // under the text; the capture places only one that is not
-        // transformed. `translate: 0px`, `scale: 1` and a zero `rotate`
-        // angle (`0deg`, `z 0deg`) are the identity; `scale: 0` is a face
-        // parked at nothing.
-        let individual = |prop: &str, identity: f64| {
-            let raw = pseudo_str(dom, el, which, prop);
-            let raw = js::trim(&raw);
-            raw.is_empty() || raw == "none" || raw.split_whitespace().all(|t| parse_float(t) == identity)
-        };
-        let unrotated = {
-            let raw = pseudo_str(dom, el, which, "rotate");
-            let raw = js::trim(&raw);
-            raw.is_empty() || raw == "none" || raw.split_whitespace().last().is_some_and(|angle| parse_float(angle) == 0.0)
-        };
-        let matrix: String = pseudo_str(dom, el, which, "transform").split_whitespace().collect();
-        let untransformed = matrix.is_empty() || matrix == "none" || is_identity_matrix(&matrix);
-        if !(untransformed && individual("translate", 0.0) && individual("scale", 1.0) && unrotated) {
+        if !pseudo_face_in_place(dom, el, which, &dom.direct_text_rect(el).unwrap_or(*rect)) {
             continue;
         }
         let w = pseudo_px(dom, el, which, "width");
@@ -1189,7 +1304,7 @@ fn names_close_control_dom(dom: &dyn Dom, el: ElId) -> bool {
 /// Whether the element lies wholly within the page's width, give or take a
 /// pixel. A marquee's first copy starting past the left edge, or a card cut
 /// by a carousel's right edge, is only partly readable.
-fn wholly_within_page_width(dom: &dyn Dom, rect: &Rect) -> bool {
+pub(crate) fn wholly_within_page_width(dom: &dyn Dom, rect: &Rect) -> bool {
     let width = dom.inner_width();
     if !num_truthy(width) {
         return true;
@@ -2983,9 +3098,25 @@ pub fn check_element_colors_dom_in(
     // Text under a box labelled as a screenshot is advisory too (r13-t5),
     // decided here so it claims only the advisory pairs and never hides
     // the page's own text wearing the same colours.
+    // The ink's best ratio over the ground the walk read, which a ghost
+    // word's faint-ground test takes (taste call r14-t3).
+    let ghost_ratio = || {
+        let ink = color_opts.visible_text.or(color_opts.text_color)?;
+        let grounds: Vec<Rgba> = match &color_opts.effective_bg_stops {
+            Some(stops) if !stops.is_empty() => stops.clone(),
+            _ => vec![color_opts.effective_bg?],
+        };
+        grounds
+            .iter()
+            .map(|g| {
+                let seen = crate::browser::visual::blend_rgba(Some(&ink), Some(g)).unwrap_or(ink);
+                crate::color::contrast_ratio(&seen, g)
+            })
+            .reduce(f64::max)
+    };
     let is_decorative = || {
         *decorative.get_or_init(|| {
-            super::decorative_text::is_decorative_text_dom(dom, el)
+            super::decorative_text::decorative_text_shape_measured_dom(dom, el, ghost_ratio()).is_some()
                 || dimmed_by_a_state(dom, el, surface_host)
                 || mockups.is_some_and(|m| m.signal(el) == Some(super::hidden_mockup::MockupSignal::Labelled))
         })
@@ -3423,8 +3554,329 @@ pub fn dom_accent_dash_pseudo(dom: &dyn Dom, el: ElId) -> bool {
     false
 }
 
+const HERO_PILL_SKIP_SELECTOR: &str = "nav,form,table,thead,tbody,tfoot,figure,figcaption,ol,ul,li,header,footer,aside,a,button,[role=\"navigation\"],[role=\"button\"],[role=\"link\"],[role=\"listitem\"],[role=\"option\"],[aria-label*=\"breadcrumb\" i],[class*=\"breadcrumb\" i],[aria-hidden=\"true\"],[data-impeccable-allow-kickers]";
+const HERO_PILL_FORBIDDEN_DESCENDANTS: &str = "a,button,[role=\"button\"],[role=\"link\"],img,picture,video,canvas";
+
+fn dom_has_pill_chrome(dom: &dyn Dom, el: ElId) -> bool {
+    let r = dom.rect(el);
+    if !r.all_finite() || r.height < 14.0 || r.height > 48.0 || r.width <= r.height * 1.4 || r.width > 560.0 {
+        return false;
+    }
+    let br = dom.style(el, "borderRadius");
+    let first_br = br.split('/').next().unwrap_or("").split_whitespace().next().unwrap_or("");
+    let pill_radius = if let Some(pct) = first_br.strip_suffix('%') {
+        parse_float(pct) >= 40.0
+    } else {
+        parse_float(first_br) >= (r.height * 0.4).max(10.0)
+    };
+    if !pill_radius {
+        return false;
+    }
+    let has_bg = parse_any_color(Some(&dom.style(el, "backgroundColor")))
+        .is_some_and(|c| c.alpha_or_one() >= 0.04);
+    if has_bg {
+        return true;
+    }
+    let bw = style_px(dom, el, "borderTopWidth");
+    bw >= 0.5
+        && parse_any_color(Some(&dom.style(el, "borderTopColor")))
+            .is_some_and(|c| c.alpha_or_one() >= 0.08)
+}
+
+fn dom_resolve_hero_pill(dom: &dyn Dom, sibling: ElId) -> Option<ElId> {
+    if dom_has_pill_chrome(dom, sibling) {
+        return Some(sibling);
+    }
+    if super::text_collectors::clean_inline_text(dom, sibling).is_empty() {
+        let children = dom.children(sibling);
+        if children.len() == 1 && dom_has_pill_chrome(dom, children[0]) {
+            return Some(children[0]);
+        }
+    }
+    None
+}
+
+fn dom_is_leading_mark(pill_rect: Rect, mark_rect: Rect, rtl: bool) -> bool {
+    if !mark_rect.all_finite() || mark_rect.width <= 0.0 || mark_rect.height <= 0.0 {
+        return false;
+    }
+    if rtl {
+        let from_right = pill_rect.right - mark_rect.right;
+        from_right >= -2.0 && from_right <= 28.0 && mark_rect.left > pill_rect.left + 20.0
+    } else {
+        let from_left = mark_rect.left - pill_rect.left;
+        from_left >= -2.0 && from_left <= 28.0 && mark_rect.right < pill_rect.right - 20.0
+    }
+}
+
+fn dom_has_leading_icon_or_dot(dom: &dyn Dom, pill: ElId) -> bool {
+    let pill_rect = dom.rect(pill);
+    let rtl = dom.style(pill, "direction").eq_ignore_ascii_case("rtl");
+    // Multi-part pills ("New · ...", multi-tag rows) hold 2+ text children.
+    let text_children = dom
+        .children(pill)
+        .into_iter()
+        .filter(|&c| !js::trim(&dom.text_content(c)).is_empty())
+        .count();
+    if text_children > 1 {
+        return false;
+    }
+    for svg in dom.query_all(Some(pill), "svg").unwrap_or_default() {
+        let sr = dom.rect(svg);
+        if (6.0..=24.0).contains(&sr.width)
+            && (6.0..=24.0).contains(&sr.height)
+            && dom_is_leading_mark(pill_rect, sr, rtl)
+        {
+            return true;
+        }
+    }
+    for el in dom.query_all(Some(pill), "span, i, div").unwrap_or_default() {
+        let r = dom.rect(el);
+        if !(3.0..=16.0).contains(&r.width)
+            || !(3.0..=16.0).contains(&r.height)
+            || (r.width - r.height).abs() > 3.0
+        {
+            continue;
+        }
+        if !js::trim(&dom.text_content(el)).is_empty() {
+            continue;
+        }
+        let filled = parse_any_color(Some(&dom.style(el, "backgroundColor")))
+            .is_some_and(|c| c.alpha_or_one() >= 0.1);
+        if filled && dom_is_leading_mark(pill_rect, r, rtl) {
+            return true;
+        }
+    }
+    false
+}
+
+const HERO_PILL_BREADCRUMB_SELECTOR: &str = "[aria-label*=\"breadcrumb\" i],[class*=\"breadcrumb\" i],[itemtype*=\"BreadcrumbList\" i]";
+
+fn dom_is_breadcrumb_el(dom: &dyn Dom, el: ElId, pill_rect: Rect) -> bool {
+    if matches_or_false(dom, el, HERO_PILL_BREADCRUMB_SELECTOR)
+        || dom
+            .query_one(Some(el), HERO_PILL_BREADCRUMB_SELECTOR)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return true;
+    }
+    let tag = tag_lower(dom, el);
+    if !matches!(tag.as_str(), "nav" | "ol" | "div" | "p") {
+        return false;
+    }
+    let r = dom.rect(el);
+    if !r.all_finite() || r.height <= 0.0 || r.bottom > pill_rect.top + 12.0 {
+        return false;
+    }
+    let text = dom.text_content(el);
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.len() > 140 {
+        return false;
+    }
+    let has_sep = collapsed.contains(" / ")
+        || collapsed.contains(" › ")
+        || collapsed.contains(" » ")
+        || collapsed.contains(" > ")
+        || collapsed.contains('/');
+    has_sep
+        && !dom.query_all(Some(el), "a").unwrap_or_default().is_empty()
+}
+
+fn dom_has_breadcrumb_above(dom: &dyn Dom, sibling: ElId, pill: ElId) -> bool {
+    let pill_rect = dom.rect(pill);
+    let mut cur = Some(sibling);
+    for _ in 0..2 {
+        let Some(node) = cur else { break };
+        let mut prev = dom.previous_element_sibling(node);
+        let mut steps = 0;
+        while let Some(p) = prev {
+            if dom_is_breadcrumb_el(dom, p, pill_rect) {
+                return true;
+            }
+            steps += 1;
+            if steps >= 4 {
+                break;
+            }
+            prev = dom.previous_element_sibling(p);
+        }
+        cur = dom.parent(node);
+        if cur == dom.body() || cur == dom.document_element() {
+            break;
+        }
+    }
+    false
+}
+
+fn dom_has_byline_or_date_below(dom: &dyn Dom, heading: ElId) -> bool {
+    let check_el = |el: ElId| -> bool {
+        if tag_lower(dom, el) == "time"
+            || dom.query_one(Some(el), "time").ok().flatten().is_some()
+        {
+            return true;
+        }
+        let text = dom.text_content(el);
+        let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::checks::rules::is_byline_or_date_line(&collapsed)
+    };
+    let mut next = dom.next_element_sibling(heading);
+    let mut steps = 0;
+    while let Some(n) = next {
+        if check_el(n) {
+            return true;
+        }
+        steps += 1;
+        if steps >= 3 {
+            break;
+        }
+        next = dom.next_element_sibling(n);
+    }
+    if steps == 0 {
+        if let Some(parent) = dom.parent(heading) {
+            if dom.children(parent).len() == 1 {
+                if let Some(n) = dom.next_element_sibling(parent) {
+                    if check_el(n) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dom_is_inner_content_page(dom: &dyn Dom, page_url: Option<&str>) -> bool {
+    if page_url.is_some_and(crate::checks::rules::is_inner_content_url_path) {
+        return true;
+    }
+    let path = dom.pathname();
+    if !path.is_empty() && crate::checks::rules::is_inner_content_url_path(&path) {
+        return true;
+    }
+    if let Ok(Some(canon)) = dom.query_one(None, "link[rel=\"canonical\"]") {
+        if dom
+            .attr(canon, "href")
+            .as_deref()
+            .is_some_and(crate::checks::rules::is_inner_content_url_path)
+        {
+            return true;
+        }
+    }
+    if let Ok(Some(og)) = dom.query_one(None, "meta[property=\"og:url\"]") {
+        if dom
+            .attr(og, "content")
+            .as_deref()
+            .is_some_and(crate::checks::rules::is_inner_content_url_path)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn dom_pill_matches_name_label(dom: &dyn Dom, pill: ElId, heading: ElId) -> bool {
+    let pill_text = dom.text_content(pill);
+    let heading_text = dom.text_content(heading);
+    let page_title = dom
+        .query_one(None, "title")
+        .ok()
+        .flatten()
+        .map(|t| dom.text_content(t));
+    let nav_texts: Vec<String> = dom
+        .query_all(None, "nav a, [role=\"navigation\"] a, header a")
+        .unwrap_or_default()
+        .into_iter()
+        .take(64)
+        .map(|a| dom.text_content(a))
+        .filter(|t| !js::trim(t).is_empty())
+        .collect();
+    crate::checks::rules::is_pill_name_label(
+        &pill_text,
+        &heading_text,
+        page_title.as_deref(),
+        &nav_texts,
+    )
+}
+
+fn dom_is_icon_pill_eyebrow(
+    dom: &dyn Dom,
+    sibling: ElId,
+    pill: ElId,
+    heading: ElId,
+    ty: ElId,
+    page_url: Option<&str>,
+) -> bool {
+    if !matches!(tag_lower(dom, pill).as_str(), "div" | "span" | "p" | "small") {
+        return false;
+    }
+    if closest_or_none(dom, pill, HERO_PILL_SKIP_SELECTOR).is_some()
+        || closest_or_none(dom, heading, HERO_PILL_SKIP_SELECTOR).is_some()
+    {
+        return false;
+    }
+    if dom.style(pill, "cursor").eq_ignore_ascii_case("pointer")
+        || dom.style(sibling, "cursor").eq_ignore_ascii_case("pointer")
+    {
+        return false;
+    }
+    if !dom
+        .query_all(Some(pill), HERO_PILL_FORBIDDEN_DESCENDANTS)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return false;
+    }
+    // Skip pills inside card-sized <article> elements (keep page-wide articles > 2 viewports).
+    if let Some(article) = closest_or_none(dom, heading, "article") {
+        let vh = dom.inner_height();
+        if dom.contains(article, pill) && vh > 0.0 && dom.rect(article).height <= vh * 2.0 {
+            return false;
+        }
+    }
+    if super::painted::unpainted_for(dom, sibling, super::painted::PaintGate::Text).is_some()
+        || super::painted::unpainted_for(dom, pill, super::painted::PaintGate::Text).is_some()
+    {
+        return false;
+    }
+    if super::text_collectors::label_beside_heading(dom, ty, heading)
+        || !super::text_collectors::label_near_heading(dom, pill, heading)
+    {
+        return false;
+    }
+    if !dom_has_leading_icon_or_dot(dom, pill) {
+        return false;
+    }
+    if dom_is_inner_content_page(dom, page_url)
+        || dom_has_breadcrumb_above(dom, sibling, pill)
+        || dom_has_byline_or_date_below(dom, heading)
+        || dom_pill_matches_name_label(dom, pill, heading)
+    {
+        return false;
+    }
+    true
+}
+
+/// The element `hero-eyebrow-chip` attaches its finding to for `h1` `el`:
+/// the pill child when `previous_element_sibling(el)` is a single-child
+/// wrapper around the pill (so selector and bounding rect land on the pill
+/// itself rather than a full-width wrapper), otherwise the sibling itself.
+pub fn hero_eyebrow_target_dom(dom: &dyn Dom, el: ElId) -> Option<ElId> {
+    let sibling = dom.previous_element_sibling(el)?;
+    Some(dom_resolve_hero_pill(dom, sibling).unwrap_or(sibling))
+}
+
 /// JS: checks.mjs#checkElementHeroEyebrowDOM(el)
 pub fn check_element_hero_eyebrow_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
+    check_element_hero_eyebrow_dom_with_url(dom, el, None)
+}
+
+/// Same check with an optional host-supplied page URL for inner-path gating.
+pub fn check_element_hero_eyebrow_dom_with_url(
+    dom: &dyn Dom,
+    el: ElId,
+    page_url: Option<&str>,
+) -> Vec<RuleHit> {
     let tag = tag_lower(dom, el);
     if tag != "h1" {
         return Vec::new();
@@ -3432,9 +3884,13 @@ pub fn check_element_hero_eyebrow_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
     let Some(sibling) = dom.previous_element_sibling(el) else {
         return Vec::new();
     };
+    let pill = dom_resolve_hero_pill(dom, sibling);
+    let target = pill.unwrap_or(sibling);
     // A chip wraps its text in a span beside an icon or inside a bare box:
     // the element holding the text sets its size, case and tracking.
-    let ty = super::text_collectors::label_type_element(dom, sibling);
+    let ty = super::text_collectors::label_type_element(dom, target);
+    let sibling_is_icon_pill = pill
+        .is_some_and(|p| dom_is_icon_pill_eyebrow(dom, sibling, p, el, ty, page_url));
     check_hero_eyebrow(&HeroEyebrowOpts {
         heading_tag: tag,
         heading_text: Some(dom.text_content(el)),
@@ -3445,8 +3901,8 @@ pub fn check_element_hero_eyebrow_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
             "[role=\"tabpanel\"], [role=\"dialog\"], [role=\"application\"], dialog",
         )
         .is_some(),
-        sibling_tag: Some(tag_lower(dom, sibling)),
-        sibling_text: Some(dom.text_content(sibling)),
+        sibling_tag: Some(tag_lower(dom, target)),
+        sibling_text: Some(dom.text_content(target)),
         sibling_text_transform: Some(dom.style(ty, "textTransform")),
         sibling_font_size: style_px(dom, ty, "fontSize"),
         sibling_letter_spacing: style_px(dom, ty, "letterSpacing"),
@@ -3454,11 +3910,12 @@ pub fn check_element_hero_eyebrow_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
         sibling_color: Some(dom.style(ty, "color")),
         sibling_has_accent_dash_pseudo: dom_accent_dash_pseudo(dom, sibling),
         sibling_tracking_floor_em: Some(crate::checks::rules::HERO_EYEBROW_TRACKING_EM),
-        sibling_holds_time: tag_lower(dom, sibling) == "time"
+        sibling_holds_time: tag_lower(dom, target) == "time"
             || dom
-                .query_all(Some(sibling), "time")
+                .query_all(Some(target), "time")
                 .map(|t| !t.is_empty())
                 .unwrap_or(false),
+        sibling_is_icon_pill,
     })
 }
 
@@ -3659,6 +4116,9 @@ pub fn check_element_glow_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
 /// A stop painting under this much alpha is a tint over whatever sits behind
 /// it, not a palette decision (Tailwind's `/5` and `/10` fills, 0.13 washes).
 const AI_PALETTE_MIN_STOP_ALPHA: f64 = 0.15;
+/// A gradient of one colour whose every stop keeps this much alpha or more
+/// is that colour laid flat, not a fade.
+const AI_PALETTE_SAME_COLOUR_FADE_MIN_ALPHA: f64 = 0.75;
 /// Past this blur radius a gradient is atmosphere: no edge and no hue
 /// survives it as something a visitor reads as a color choice.
 const AI_PALETTE_MAX_BLUR_PX: f64 = 24.0;
@@ -3854,6 +4314,15 @@ fn ai_palette_gradient_hit(
             && c.b == first.b
             && c.alpha_or_one() == first.alpha_or_one()
     }) {
+        return None;
+    }
+    // One colour fading only a little (articulation-hub.vercel.app's
+    // `rgb(29, 74, 84)` to the same at 0.8, observations-1010 row 14) still
+    // reads as that flat colour over what lies behind; the ramp a glow blob
+    // draws runs down toward transparent.
+    if stops.iter().all(|c| c.r == first.r && c.g == first.g && c.b == first.b)
+        && stops.iter().all(|c| c.alpha_or_one() >= AI_PALETTE_SAME_COLOUR_FADE_MIN_ALPHA)
+    {
         return None;
     }
     let rect = element_rect(dom, el)?;
@@ -6595,9 +7064,13 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].id, "side-tab");
         assert!(hits[0].snippet.contains("3px stripe on a row or cell (left edge)"), "{}", hits[0].snippet);
+        // Any colour that paints: a neutral, a slate.
+        for neutral in ["rgb(229, 231, 235) 3px 0px 0px 0px inset", "rgb(46, 61, 84) 3px 0px 0px 0px inset"] {
+            d.set_style(td, "boxShadow", neutral);
+            assert_eq!(check_element_inset_stripe_dom(&d, td).len(), 1, "{neutral}");
+        }
         for silent in [
-            "rgb(229, 231, 235) 3px 0px 0px 0px inset",
-            "rgb(46, 61, 84) 3px 0px 0px 0px inset",
+            "rgba(220, 38, 38, 0.05) 3px 0px 0px 0px inset",
             "rgb(220, 38, 38) 3px 0px 4px 0px inset",
             "rgb(220, 38, 38) 0px -3px 0px 0px inset",
             "rgb(220, 38, 38) 1px 0px 0px 0px inset",
@@ -6613,26 +7086,23 @@ mod tests {
         assert!(check_element_inset_stripe_dom(&d, td).is_empty());
         d.set_attr(tr, "class", "is-broken");
         assert_eq!(check_element_inset_stripe_dom(&d, td).len(), 1);
-        // A selected row's stripe marks the selection.
+        // A selected row's stripe is a side tab too.
         d.set_attr(tr, "aria-selected", "true");
-        assert!(check_element_inset_stripe_dom(&d, td).is_empty());
-        // Off a table, the stripe is the card tell only on a rounded card.
+        assert_eq!(check_element_inset_stripe_dom(&d, td).len(), 1);
+        // Off a table, a bar is a side tab only on a rounded box, at any
+        // width.
         let card_stripe = "rgb(99, 102, 241) 4px 0px 0px 0px inset";
         d.set_styles(card, &[("boxShadow", card_stripe), ("borderRadius", "0px")]);
         assert!(check_element_inset_stripe_dom(&d, card).is_empty());
-        d.set_style(card, "borderRadius", "12px");
-        assert_eq!(check_element_inset_stripe_dom(&d, card).len(), 1);
-        // A rounded row-like card is a card: square away from the stripe, it
-        // is silent; rounded away from it, it is the card tell.
-        d.set_attr(card, "class", "row-card is-error");
-        d.set_styles(card, &[("boxShadow", red), ("borderRadius", "12px 0px 0px 12px")]);
+        d.set_style(card, "boxShadow", "rgb(17, 24, 39) 1px 0px 0px 0px inset");
         assert!(check_element_inset_stripe_dom(&d, card).is_empty());
-        d.set_style(card, "borderRadius", "12px");
+        d.set_style(card, "borderRadius", "6px");
+        assert_eq!(check_element_inset_stripe_dom(&d, card).len(), 1);
+        // A rounded row-like card is a card, whatever its state.
+        d.set_attr(card, "class", "row-card is-selected");
+        d.set_styles(card, &[("boxShadow", red), ("borderRadius", "12px 0px 0px 12px")]);
         let hits = check_element_inset_stripe_dom(&d, card);
         assert!(hits.len() == 1 && !hits[0].snippet.contains("row or cell"), "{hits:?}");
-        // A selected rounded card's stripe marks the selection.
-        d.set_attr(card, "class", "row-card is-selected");
-        assert!(check_element_inset_stripe_dom(&d, card).is_empty());
         // A cell in a row named by class takes the row's state and selection.
         let list = d.add(Some(body), "div");
         let row = d.add(Some(list), "div");
@@ -6645,8 +7115,8 @@ mod tests {
         d.set_attr(cell, "class", "table__cell");
         d.set_styles(cell, &[("boxShadow", red), ("borderRadius", "0px"), ("backgroundColor", "rgb(248, 250, 252)")]);
         assert_eq!(check_element_inset_stripe_dom(&d, cell).len(), 1);
-        d.set_attr(row, "class", "table__row is-broken is-selected");
-        assert!(check_element_inset_stripe_dom(&d, cell).is_empty());
+        d.set_attr(row, "class", "table__row is-selected");
+        assert_eq!(check_element_inset_stripe_dom(&d, cell).len(), 1);
         // A cell's wrappers are not its row: the walk goes on to the row.
         let table = d.add(Some(body), "table");
         let tr = d.add(Some(table), "tr");
@@ -6660,7 +7130,7 @@ mod tests {
         d.set_attr(inner, "class", "cell-content");
         d.set_attr(tr, "aria-selected", "true");
         d.set_styles(inner, &[("boxShadow", red), ("borderRadius", "0px")]);
-        assert!(check_element_inset_stripe_dom(&d, inner).is_empty());
+        assert_eq!(check_element_inset_stripe_dom(&d, inner).len(), 1);
         d.set_attr(tr, "aria-selected", "false");
         d.set_attr(tr, "class", "is-error");
         d.set_style(inner, "backgroundColor", "rgb(248, 250, 252)");
@@ -6671,11 +7141,9 @@ mod tests {
         assert_eq!(check_element_inset_stripe_dom(&d, inner).len(), 1);
         d.set_attr(td, "class", "table__cell");
         assert!(check_element_inset_stripe_dom(&d, inner).is_empty());
-        // A selection named in `data-state` (Radix, shadcn) marks the
-        // selection, not a status.
+        // A selection named in `data-state` (Radix, shadcn) is a state.
         d.set_attr(tr, "data-state", "selected");
-        d.set_style(inner, "backgroundColor", "rgba(0, 0, 0, 0)");
-        assert!(check_element_inset_stripe_dom(&d, inner).is_empty());
+        assert_eq!(check_element_inset_stripe_dom(&d, inner).len(), 1);
         d.set_attr(tr, "data-state", "failed");
         d.set_style(inner, "backgroundColor", "rgb(248, 250, 252)");
         assert_eq!(check_element_inset_stripe_dom(&d, inner).len(), 1);
@@ -6685,7 +7153,144 @@ mod tests {
     }
 
     #[test]
-    fn pseudo_stripe_flags_left_stripe_and_skips_neutral() {
+    fn side_border_on_a_status_cell_is_a_side_tab() {
+        let (mut d, body) = page();
+        let table = d.add(Some(body), "table");
+        let tr = d.add(Some(table), "tr");
+        let td = d.add(Some(tr), "td");
+        for (el, w) in [(table, 600.0), (tr, 600.0), (td, 200.0)] {
+            visible(&mut d, el);
+            d.set_rect(el, 0.0, 0.0, w, 48.0);
+        }
+        d.set_attr(tr, "data-state", "failed");
+        let stripe = [
+            ("boxShadow", "none"),
+            ("borderRadius", "0px"),
+            ("borderTopWidth", "0px"),
+            ("borderRightWidth", "0px"),
+            ("borderBottomWidth", "0px"),
+            ("borderLeftWidth", "3px"),
+            ("borderTopStyle", "none"),
+            ("borderRightStyle", "none"),
+            ("borderBottomStyle", "none"),
+            ("borderLeftStyle", "solid"),
+            ("borderLeftColor", "rgb(194, 65, 12)"),
+        ];
+        d.set_styles(td, &stripe);
+        let hits = check_element_inset_stripe_dom(&d, td);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].snippet, "td — border-left 3px stripe on a row or cell (left edge)");
+        let red = "rgb(194, 65, 12)";
+        for (props, why) in [
+            (&[("borderLeftStyle", "none")][..], "no border drawn"),
+            (&[("borderLeftColor", "rgba(0, 0, 0, 0)")], "transparent"),
+            (
+                &[
+                    ("borderTopWidth", "1px"),
+                    ("borderTopStyle", "solid"),
+                    ("borderTopColor", red),
+                    ("borderBottomWidth", "1px"),
+                    ("borderBottomStyle", "solid"),
+                    ("borderBottomColor", red),
+                ],
+                "a frame",
+            ),
+        ] {
+            d.set_styles(td, props);
+            assert!(check_element_inset_stripe_dom(&d, td).is_empty(), "{why}");
+            d.set_styles(td, &stripe);
+        }
+        d.set_styles(
+            td,
+            &[("borderLeftWidth", "0px"), ("borderRightWidth", "3px"), ("borderRightStyle", "solid"), ("borderRightColor", red)],
+        );
+        assert_eq!(check_element_inset_stripe_dom(&d, td)[0].snippet, "td — border-right 3px stripe on a row or cell (right edge)");
+        d.set_styles(td, &stripe);
+        // An ARIA row's side border is the borders check's side bar, once
+        // the row is rounded.
+        let grid_row = d.add(Some(body), "div");
+        visible(&mut d, grid_row);
+        d.set_rect(grid_row, 0.0, 0.0, 600.0, 48.0);
+        d.set_attr(grid_row, "role", "row");
+        d.add_selector(grid_row, "[role=\"row\"]");
+        d.set_attr(grid_row, "class", "has-error");
+        d.set_styles(grid_row, &stripe);
+        assert!(check_element_inset_stripe_dom(&d, grid_row).is_empty(), "ARIA row");
+        assert!(check_element_borders_dom(&d, grid_row).is_empty(), "square ARIA row");
+        d.set_style(grid_row, "borderRadius", "6px");
+        assert_eq!(check_element_borders_dom(&d, grid_row).len(), 1, "rounded ARIA row");
+        // A plain cell is a stripe only while it paints nothing else.
+        let plain_row = d.add(Some(table), "tr");
+        let plain = d.add(Some(plain_row), "td");
+        for el in [plain_row, plain] {
+            visible(&mut d, el);
+            d.set_rect(el, 0.0, 0.0, 200.0, 48.0);
+        }
+        d.set_styles(plain, &stripe);
+        assert_eq!(check_element_inset_stripe_dom(&d, plain).len(), 1);
+        d.set_styles(plain, &[("borderRightWidth", "1px"), ("borderRightStyle", "solid"), ("borderRightColor", red)]);
+        assert!(check_element_inset_stripe_dom(&d, plain).is_empty(), "another side drawn on a plain cell");
+        d.set_styles(plain, &stripe);
+        d.set_style(plain, "backgroundImage", "linear-gradient(rgb(248, 250, 252), rgb(226, 232, 240))");
+        assert!(check_element_inset_stripe_dom(&d, plain).is_empty(), "a plain cell shaded with a gradient");
+        d.set_attr(tr, "aria-selected", "true");
+        assert_eq!(check_element_inset_stripe_dom(&d, td).len(), 1, "selected row");
+    }
+
+    /// A plain cell's border between two cells is a column rule; the row's
+    /// outer edge, or a state, is a stripe.
+    #[test]
+    fn a_column_rule_between_cells_is_not_a_row_stripe() {
+        let (mut d, body) = page();
+        let table = d.add(Some(body), "table");
+        let tr = d.add(Some(table), "tr");
+        let first = d.add(Some(tr), "td");
+        let second = d.add(Some(tr), "td");
+        for (el, w) in [(table, 600.0), (tr, 600.0), (first, 200.0), (second, 200.0)] {
+            visible(&mut d, el);
+            d.set_rect(el, 0.0, 0.0, w, 48.0);
+        }
+        let rule = [
+            ("boxShadow", "none"),
+            ("borderRadius", "0px"),
+            ("borderTopWidth", "0px"),
+            ("borderRightWidth", "0px"),
+            ("borderBottomWidth", "0px"),
+            ("borderLeftWidth", "2px"),
+            ("borderLeftStyle", "solid"),
+            ("borderLeftColor", "rgb(221, 221, 221)"),
+        ];
+        d.set_styles(second, &rule);
+        assert!(check_element_inset_stripe_dom(&d, second).is_empty());
+        d.set_styles(second, &[("borderLeftWidth", "0px"), ("boxShadow", "rgb(221, 221, 221) 2px 0px 0px 0px inset")]);
+        assert!(check_element_inset_stripe_dom(&d, second).is_empty());
+        d.set_styles(first, &rule);
+        assert_eq!(check_element_inset_stripe_dom(&d, first).len(), 1);
+        d.set_attr(tr, "class", "is-error");
+        assert_eq!(check_element_inset_stripe_dom(&d, second).len(), 1);
+    }
+
+    /// A row after another row is still its own outer edge.
+    #[test]
+    fn a_row_after_another_row_keeps_its_stripe() {
+        let (mut d, body) = page();
+        let grid = d.add(Some(body), "div");
+        let first = d.add(Some(grid), "div");
+        let second = d.add(Some(grid), "div");
+        for el in [grid, first, second] {
+            visible(&mut d, el);
+            d.set_rect(el, 0.0, 0.0, 600.0, 48.0);
+        }
+        for row in [first, second] {
+            d.set_attr(row, "role", "row");
+            d.add_selector(row, "[role=\"row\"]");
+        }
+        d.set_styles(second, &[("boxShadow", "rgb(220, 38, 38) 3px 0px 0px 0px inset"), ("borderRadius", "0px")]);
+        assert_eq!(check_element_inset_stripe_dom(&d, second).len(), 1);
+    }
+
+    #[test]
+    fn pseudo_stripe_flags_left_stripe_in_any_colour() {
         let (mut d, body) = page();
         let card = d.add(Some(body), "div");
         visible(&mut d, card);
@@ -6714,15 +7319,17 @@ mod tests {
             "div.card.feature::before — absolute 4px pseudo-element stripe (left)"
         );
         d.set_pseudo_style(card, "::before", "backgroundColor", "rgb(120, 120, 120)");
+        assert_eq!(check_element_pseudo_stripe_dom(&d, card).len(), 1);
+        d.set_pseudo_style(card, "::before", "backgroundColor", "rgba(0, 0, 0, 0)");
         assert!(check_element_pseudo_stripe_dom(&d, card).is_empty());
     }
 
     #[test]
-    fn pseudo_stripe_skips_a_square_host() {
+    fn pseudo_stripe_is_a_side_tab_only_on_a_rounded_host() {
         let (mut d, body) = page();
         let quote = d.add(Some(body), "div");
         visible(&mut d, quote);
-        d.set_attr(quote, "class", "pullquote");
+        d.set_attr(quote, "class", "note");
         d.set_rect(quote, 0.0, 0.0, 300.0, 120.0);
         d.set_styles(quote, &[("borderRadius", "0px")]);
         for (p, v) in [
@@ -6741,84 +7348,67 @@ mod tests {
             d.set_pseudo_style(quote, "::before", p, v);
         }
         assert!(check_element_pseudo_stripe_dom(&d, quote).is_empty());
+        d.set_style(quote, "borderRadius", "4px");
+        assert_eq!(check_element_pseudo_stripe_dom(&d, quote).len(), 1);
+        d.set_pseudo_style(quote, "::before", "width", "1px");
+        assert_eq!(check_element_pseudo_stripe_dom(&d, quote).len(), 1);
     }
 
-    /// The side accent is the tell only on a rounded card, and the corners
-    /// that decide it are the two the stripe does not touch.
+    /// A side border is a side tab on any box from 2px, and at any width on
+    /// a box rounded at all.
     #[test]
-    fn side_border_needs_a_radius_away_from_the_stripe() {
+    fn side_border_is_a_side_bar_only_on_a_rounded_box() {
         let mut d = FakeDom::new();
         let (_html, body) = d.with_page();
         let card = d.add(Some(body), "div");
         d.set_rect(card, 0.0, 0.0, 300.0, 100.0);
-        let with_radius = |d: &mut FakeDom, radius: &str| {
+        let button = d.add(Some(body), "button");
+        d.set_rect(button, 0.0, 0.0, 200.0, 32.0);
+        let with_on = |d: &mut FakeDom, el: ElId, width: &str, radius: &str| {
             d.set_styles(
-                card,
+                el,
                 &[
                     ("borderTopWidth", "0px"),
                     ("borderRightWidth", "0px"),
                     ("borderBottomWidth", "0px"),
-                    ("borderLeftWidth", "4px"),
+                    ("borderLeftWidth", width),
                     ("borderTopColor", "rgb(0, 0, 0)"),
                     ("borderRightColor", "rgb(0, 0, 0)"),
                     ("borderBottomColor", "rgb(0, 0, 0)"),
-                    ("borderLeftColor", "rgb(59, 130, 246)"),
+                    ("borderLeftColor", "rgb(156, 163, 175)"),
                     ("borderRadius", radius),
                     ("backgroundColor", "rgba(0, 0, 0, 0)"),
                 ],
             );
         };
-
-        with_radius(&mut d, "0px");
-        assert!(check_element_borders_dom(&d, card).is_empty());
-
-        with_radius(&mut d, "2px");
-        assert!(check_element_borders_dom(&d, card).is_empty());
-
-        with_radius(&mut d, "10px");
-        let hits = check_element_borders_dom(&d, card);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "side-tab");
-        assert_eq!(hits[0].snippet, "border-left: 4px + border-radius: 10px");
-
-        // Rounded only along the left stripe: the card still reads square.
-        with_radius(&mut d, "10px 0px 0px 10px");
-        assert!(check_element_borders_dom(&d, card).is_empty());
-
-        // Rounded away from the stripe, square where it runs: the tab shape.
-        with_radius(&mut d, "0px 10px 10px 0px");
-        let hits = check_element_borders_dom(&d, card);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "side-tab");
-        assert_eq!(hits[0].snippet, "border-left: 4px");
-
-        // walkthroughs-35 (submitmap.com 7678, 7682): a 2px stripe on a card
-        // rounded only away from it. The leading radius value is 0, and the
-        // far corners are what the stripe is read against.
-        d.set_style(card, "borderLeftWidth", "2px");
-        with_radius(&mut d, "0px 12px 12px 0px");
-        d.set_style(card, "borderLeftWidth", "2px");
-        let hits = check_element_borders_dom(&d, card);
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].snippet, "border-left: 2px + border-radius: 12px");
-        // The smaller far corner is the radius, and one under the rounded
-        // card floor is square.
-        d.set_style(card, "borderRadius", "0px 12px 6px 0px");
-        assert_eq!(check_element_borders_dom(&d, card)[0].snippet, "border-left: 2px + border-radius: 6px");
-        d.set_style(card, "borderRadius", "0px 12px 2px 0px");
-        assert!(check_element_borders_dom(&d, card).is_empty());
-        // A 2px stripe on a square box stays out, as before.
-        d.set_style(card, "borderRadius", "0px");
-        assert!(check_element_borders_dom(&d, card).is_empty());
-        d.set_style(card, "borderLeftWidth", "4px");
-
-        // A radius the engine cannot read is unknown, not square: a snapshot
-        // missing the column, or a value no parser resolves, keeps the find.
+        let with = |d: &mut FakeDom, width: &str, radius: &str| with_on(d, card, width, radius);
+        let snippets_of = |d: &FakeDom, el: ElId| check_element_borders_dom(d, el).into_iter().map(|h| h.snippet).collect::<Vec<_>>();
+        let snippets = |d: &FakeDom| snippets_of(d, card);
+        for (width, radius, want) in [
+            ("4px", "10px", "border-left: 4px + border-radius: 10px"),
+            ("4px", "10px 0px 0px 10px", "border-left: 4px + border-radius: 10px"),
+            ("1px", "6px", "border-left: 1px + border-radius: 6px"),
+            ("1px", "0px 6px 6px 0px", "border-left: 1px + border-radius: 6px"),
+        ] {
+            with(&mut d, width, radius);
+            assert_eq!(snippets(&d), vec![want], "{width} {radius}");
+        }
+        // Any bar on a square box is fine.
+        for width in ["1px", "2px", "6px"] {
+            with(&mut d, width, "0px");
+            assert!(snippets(&d).is_empty(), "{width}");
+        }
+        // On a pressed, active button too, once it is rounded.
+        d.set_attr(button, "aria-pressed", "true");
+        d.set_attr(button, "class", "is-active");
+        with_on(&mut d, button, "2px", "0px");
+        assert!(snippets_of(&d, button).is_empty());
+        with_on(&mut d, button, "2px", "6px");
+        assert_eq!(snippets_of(&d, button), vec!["border-left: 2px + border-radius: 6px"]);
+        // A radius the engine cannot read is not known to round the box.
         for unreadable in ["", "calc(0.5rem)", "var(--radius)"] {
-            with_radius(&mut d, unreadable);
-            let hits = check_element_borders_dom(&d, card);
-            assert_eq!(hits.len(), 1, "radius {unreadable:?}");
-            assert_eq!(hits[0].id, "side-tab");
+            with(&mut d, "4px", unreadable);
+            assert!(snippets(&d).is_empty(), "radius {unreadable:?}");
         }
     }
 
@@ -8914,6 +9504,68 @@ mod tests {
         assert!(check_element_borders_dom(&d, card).is_empty());
     }
 
+    /// observations-1010 row 17 (revenpages.fr 10139645): an accent band
+    /// across the top of a rounded mega-menu panel parked at opacity 0 and
+    /// `visibility: hidden` shows no band. The open panel reports.
+    #[test]
+    fn border_accent_on_rounded_skips_a_panel_nobody_sees() {
+        let (mut d, body) = page();
+        let menu = d.add(Some(body), "div");
+        d.set_rect(menu, 0.0, 0.0, 900.0, 400.0);
+        let panel = d.add(Some(menu), "div");
+        d.set_rect(panel, 0.0, 0.0, 280.0, 320.0);
+        d.add_text(panel, "Our services and how we work");
+        d.set_styles(
+            panel,
+            &[
+                ("borderTopWidth", "3px"),
+                ("borderTopColor", "rgb(235, 87, 71)"),
+                ("borderRightWidth", "0px"),
+                ("borderBottomWidth", "0px"),
+                ("borderLeftWidth", "0px"),
+                ("borderRadius", "4px"),
+                ("backgroundColor", "rgba(0, 0, 0, 0)"),
+            ],
+        );
+        let hits = check_element_borders_dom(&d, panel);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].id, "border-accent-on-rounded");
+        d.set_styles(menu, &[("opacity", "0"), ("visibility", "hidden")]);
+        assert!(check_element_borders_dom(&d, panel).is_empty());
+    }
+
+    /// observations-1010 row 6 (mypip.dev 10137997): the browser form reads
+    /// the circle off the element's own box.
+    #[test]
+    fn a_border_arc_on_a_ring_is_not_a_side_tab() {
+        let (mut d, body) = page();
+        let ring = d.add(Some(body), "div");
+        d.set_rect(ring, 100.0, 100.0, 64.0, 64.0);
+        d.set_styles(
+            ring,
+            &[
+                ("borderTopWidth", "0px"),
+                ("borderRightWidth", "2px"),
+                ("borderRightColor", "rgb(45, 212, 191)"),
+                ("borderBottomWidth", "0px"),
+                ("borderLeftWidth", "0px"),
+                ("borderRadius", "9999px"),
+                ("backgroundColor", "rgba(0, 0, 0, 0)"),
+            ],
+        );
+        assert!(check_element_borders_dom(&d, ring).is_empty());
+        // Corners flattened to 4px vertically are not a circle.
+        d.set_style(ring, "borderRadius", "50% / 4px");
+        assert_eq!(check_element_borders_dom(&d, ring).len(), 1);
+        d.set_style(ring, "borderRadius", "9999px");
+        // The same border on a wide rounded card is a side tab.
+        d.set_rect(ring, 100.0, 100.0, 320.0, 64.0);
+        d.set_style(ring, "borderRadius", "12px");
+        let hits = check_element_borders_dom(&d, ring);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].id, "side-tab");
+    }
+
     /// Bootstrap's floating labels and `placeholder:text-transparent` hide the
     /// placeholder so a label can take its place.
     #[test]
@@ -9216,6 +9868,28 @@ mod tests {
         let hits = palette_hits(&d, overlay);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].snippet, "Purple/violet gradient background");
+    }
+
+    /// observations-1010 row 14 (articulation-hub.vercel.app 10136044): one
+    /// colour fading only to 0.8 (0.75 or more) is that colour laid flat. The same colour
+    /// fading toward transparent is a glow blob and reports.
+    #[test]
+    fn ai_palette_gradient_skips_a_colour_that_barely_fades() {
+        let (mut d, body) = page();
+        let flat = gradient_surface(&mut d, body, "linear-gradient(135deg, rgb(29, 74, 84), rgba(29, 74, 84, 0.8))");
+        assert!(palette_hits(&d, flat).is_empty());
+        let blob = gradient_surface(&mut d, body, "radial-gradient(50% 50%, rgb(20, 184, 166) 0%, rgba(20, 184, 166, 0) 100%)");
+        assert_eq!(palette_hits(&d, blob)[0].snippet, "Cyan gradient background");
+        let half = gradient_surface(&mut d, body, "linear-gradient(90deg, rgb(20, 184, 166), rgba(20, 184, 166, 0.4))");
+        assert_eq!(palette_hits(&d, half)[0].snippet, "Cyan gradient background");
+        // Review of round 14: teal to the same at 0.5 or 0.6, and the
+        // stock violet to lavender, are visible two-tone ramps.
+        for end in ["0.5", "0.6"] {
+            let ramp = gradient_surface(&mut d, body, &format!("linear-gradient(90deg, rgb(20, 184, 166), rgba(20, 184, 166, {end}))"));
+            assert_eq!(palette_hits(&d, ramp)[0].snippet, "Cyan gradient background", "{end}");
+        }
+        let violet = gradient_surface(&mut d, body, "linear-gradient(135deg, rgb(124, 58, 237), rgba(124, 58, 237, 0.5))");
+        assert_eq!(palette_hits(&d, violet)[0].snippet, "Purple/violet gradient background");
     }
 
     /// observations-1004 row 24 (librairielorguaise.fr 10046523): a 7px
@@ -12932,6 +13606,80 @@ mod tests {
         assert!(shown[0].contains("on #c8c8c8"), "{}", shown[0]);
         // An opacity the capture did not read counts as shown.
         assert_eq!(run("rgb(200, 200, 200)", "").len(), 1);
+    }
+
+    /// observations-1010 row 8, aproov.es 10136648: the secondary button's
+    /// green sweep `::before` waits a full width to the left, inside
+    /// `overflow: hidden`, until hover. The dark label was scored on the
+    /// green, 2.5:1.
+    #[test]
+    fn a_sweep_face_parked_off_the_button_is_not_the_surface() {
+        let run = |extra: &[(&str, &str)]| {
+            let (mut d, body) = page();
+            let b = d.add(Some(body), "div");
+            visible(&mut d, b);
+            d.add_text(b, "Ver casos");
+            d.set_rect(b, 40.0, 600.0, 165.0, 48.0);
+            d.set_text_rect(b, 60.0, 612.0, 100.0, 24.0);
+            d.set_styles(
+                b,
+                &[
+                    ("backgroundColor", "rgba(253, 252, 250, 0.5)"),
+                    ("color", "rgb(42, 30, 16)"),
+                    ("fontSize", "16px"),
+                    ("fontWeight", "500"),
+                    ("position", "relative"),
+                    ("overflow", "hidden"),
+                ],
+            );
+            for (p, v) in [
+                ("content", "\"\""),
+                ("position", "absolute"),
+                ("display", "block"),
+                ("backgroundColor", "rgb(45, 106, 79)"),
+                ("backgroundImage", "none"),
+                ("top", "0px"),
+                ("left", "0px"),
+                ("width", "165px"),
+                ("height", "48px"),
+                ("opacity", "1"),
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            {
+                d.set_pseudo_style(b, "::before", p, v);
+            }
+            colors(&d, b).into_iter().filter(|h| h.id == "low-contrast").map(|h| h.snippet).collect::<Vec<_>>()
+        };
+        // Parked a full width off, translated, scaled to nothing or hidden:
+        // the label reads on the page.
+        for extra in [
+            &[("transform", "matrix(1, 0, 0, 1, -165.2, 0)")][..],
+            &[("translate", "-101%")][..],
+            &[("scale", "0 1")][..],
+            &[("rotate", "90deg")][..],
+            &[("visibility", "hidden")][..],
+        ] {
+            assert!(run(extra).is_empty(), "{extra:?}: {:?}", run(extra));
+        }
+        // Twins: in place (translate 0, the identity matrix), or moved but
+        // still under the label (a centred chip, 2deg of tilt, a 10deg skew,
+        // 1.04 of scale, a 2deg `rotate`), the face is the ground and the
+        // label fails on it.
+        for extra in [
+            &[][..],
+            &[("transform", "matrix(1, 0, 0, 1, 0, 0)"), ("translate", "0px")][..],
+            &[("left", "82.5px"), ("top", "24px"), ("transform", "matrix(1, 0, 0, 1, -82.5, -24)")][..],
+            &[("transform", "matrix(0.999391, -0.0348995, 0.0348995, 0.999391, 0, 0)")][..],
+            &[("transform", "matrix(1, 0, -0.176327, 1, 0, 0)")][..],
+            &[("transform", "matrix(1.04, 0, 0, 1.04, 0, 0)")][..],
+            &[("rotate", "-2deg")][..],
+            &[("scale", "1.04")][..],
+        ] {
+            let hits = run(extra);
+            assert_eq!(hits.len(), 1, "{extra:?}: {hits:?}");
+            assert!(hits[0].contains("on #2d6a4f"), "{}", hits[0]);
+        }
     }
 
     /// observations-47 row 12, ardainc.com 322246: the CTA paints a conic

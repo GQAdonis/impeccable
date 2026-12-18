@@ -5,7 +5,7 @@
 //! tag name, comma lists of those). Its job is to pin thresholds and snippet
 //! formats; byte parity is proven by the A/B differential against Chrome.
 
-use super::dom::{Dom, DomChild, ElId, KeyframeFrame, Rect, SelectorError};
+use super::dom::{Dom, DomChild, DrawnBounds, ElId, GlyphEdges, KeyframeFrame, Rect, SelectorError};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -42,6 +42,12 @@ pub struct FakeEl {
     pub text_line_rects: Option<Vec<Rect>>,
     /// `Dom::last_word_rects`: the word before the last, then the last.
     pub last_word_rects: Option<[Rect; 2]>,
+    /// [`Dom::glyph_edges`].
+    pub glyph_edges: Option<GlyphEdges>,
+    /// [`Dom::drawn_bounds`].
+    pub drawn_bounds: Option<DrawnBounds>,
+    /// [`Dom::centred_x`].
+    pub centred_x: Option<bool>,
     /// Selectors (exact strings) this element matches beyond `*` and its tag.
     pub selectors: Vec<String>,
     /// `id` IDL property override (`None` = "not a string", falls back to attr).
@@ -76,6 +82,12 @@ pub struct FakeDom {
     /// A recording made before shadow trees were captured
     /// ([`Dom::shadow_trees_recorded`] answers `false`).
     pub shadow_trees_unrecorded: bool,
+    /// [`Dom::text_wrap_pretty_supported`]; `None` is a probe that did not ask.
+    pub text_wrap_pretty_supported: Option<bool>,
+    /// [`Dom::document_font_faces`]; `None` is a capture that did not ask.
+    pub font_faces: Option<Vec<(String, String)>>,
+    /// [`Dom::rendered_faces`]; `None` is a capture that did not measure.
+    pub rendered_faces: Option<Vec<(String, bool)>>,
     pub els: Vec<FakeEl>,
     pub document_element: Option<ElId>,
     pub body: Option<ElId>,
@@ -492,7 +504,8 @@ impl Dom for FakeDom {
             if c == a {
                 return true;
             }
-            cur = self.els[c as usize].parent;
+            let e = &self.els[c as usize];
+            cur = e.parent.or(e.shadow_host);
         }
         false
     }
@@ -590,6 +603,9 @@ impl Dom for FakeDom {
     fn text_slot(&self, el: ElId) -> Option<ElId> {
         self.els[el as usize].text_slot
     }
+    fn shadow_host(&self, el: ElId) -> Option<ElId> {
+        self.els[el as usize].shadow_host
+    }
     fn shadow_children(&self, el: ElId) -> Vec<ElId> {
         (1..self.els.len() as ElId)
             .filter(|&i| self.els[i as usize].shadow_host == Some(el))
@@ -597,6 +613,15 @@ impl Dom for FakeDom {
     }
     fn shadow_trees_recorded(&self) -> bool {
         !self.shadow_trees_unrecorded
+    }
+    fn text_wrap_pretty_supported(&self) -> Option<bool> {
+        self.text_wrap_pretty_supported
+    }
+    fn document_font_faces(&self) -> Option<Vec<(String, String)>> {
+        self.font_faces.clone()
+    }
+    fn rendered_faces(&self) -> Option<Vec<(String, bool)>> {
+        self.rendered_faces.clone()
     }
     fn pseudo_style(&self, el: ElId, pseudo: &str, prop: &str) -> Option<String> {
         let e = &self.els[el as usize];
@@ -667,5 +692,14 @@ impl Dom for FakeDom {
     }
     fn last_word_rects(&self, el: ElId) -> Option<[Rect; 2]> {
         self.els[el as usize].last_word_rects
+    }
+    fn glyph_edges(&self, el: ElId) -> Option<GlyphEdges> {
+        self.els[el as usize].glyph_edges.clone()
+    }
+    fn drawn_bounds(&self, el: ElId) -> Option<DrawnBounds> {
+        self.els[el as usize].drawn_bounds.clone()
+    }
+    fn centred_x(&self, el: ElId) -> Option<bool> {
+        self.els[el as usize].centred_x
     }
 }
